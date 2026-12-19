@@ -1,6 +1,7 @@
 import hashlib
 import uuid
 import zipfile
+import jwt
 from io import BytesIO
 from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
@@ -12,12 +13,15 @@ from . import analysis, llm
 from .config import UPLOAD_DIR, MAX_UPLOAD_MB, ALLOWED_EXT
 from .db import get_db
 from .models import (User, Paper, PaperVersion, AnalysisRun, Submission, SubmissionHistory,
-                     RefreshToken, PasswordResetToken)
+                     RefreshToken, PasswordResetToken, RevokedAccessToken)
 from .parsing import parse_manuscript
 from .schemas import AnalyzeRequest
 from .security import (hash_password, verify_password, make_token, current_user,
-                       record_login_failure, clear_login_failures, login_delay,
-                       make_refresh_token, refresh_expiry)
+                       increment_limited, clear_limit, make_refresh_token, refresh_expiry)
+from .proxy import client_ip
+from .emailer import deliver_password_reset
+from .config import (AUTH_IP_LIMIT, AUTH_ACCOUNT_LIMIT, PASSWORD_RESET_LIMIT,
+                     PASSWORD_RESET_MINUTES, SECRET_KEY, JWT_ISSUER, JWT_AUDIENCE)
 
 router = APIRouter(prefix="/api")
 STATUSES = ["Planned", "Preparing", "Submitted", "Under review", "Revision requested", "Accepted", "Rejected", "Published"]
@@ -79,19 +83,17 @@ def register(body: RegisterIn, db: Session = Depends(get_db)):
 
 @router.post("/auth/login")
 def login(request: Request, body: LoginIn, db: Session = Depends(get_db)):
-    ip = request.headers.get("x-forwarded-for", request.client.host if request.client else "unknown").split(",")[0].strip()
+    ip = client_ip(request)
     email = body.email.strip().lower()
-    keys = [f"ip:{ip}", f"user:{email}"]
-    delay = max(login_delay(k) for k in keys)
-    if delay:
+    ip_allowed, _ = increment_limited(db, "login-ip", ip, AUTH_IP_LIMIT)
+    account_allowed, _ = increment_limited(db, "login-account", email, AUTH_ACCOUNT_LIMIT)
+    if not ip_allowed or not account_allowed:
         raise HTTPException(429, "Too many login attempts. Please try again later.")
     u = db.scalar(select(User).where(User.email == body.email.strip().lower()))
     if not u or not verify_password(body.password, u.password_hash):
-        for key in keys:
-            record_login_failure(key)
         raise HTTPException(401, "Email or password is incorrect.")
-    for key in keys:
-        clear_login_failures(key)
+    clear_limit(db, "login-ip", ip)
+    clear_limit(db, "login-account", email)
     raw, digest = make_refresh_token()
     db.add(RefreshToken(user_id=u.id, token_hash=digest, expires_at=refresh_expiry()))
     db.commit()
@@ -115,28 +117,59 @@ def refresh(body: RefreshIn, db: Session = Depends(get_db)):
 
 
 @router.post("/auth/logout")
-def logout(body: RefreshIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+def logout(request: Request, body: RefreshIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
     digest = hashlib.sha256(body.refresh_token.encode()).hexdigest()
     row = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest, RefreshToken.user_id == u.id))
     if row:
         row.revoked_at = datetime.now(timezone.utc)
         db.commit()
+    authorization = request.headers.get("authorization", "")
+    if authorization.lower().startswith("bearer "):
+        data = jwt.decode(
+            authorization[7:], SECRET_KEY, algorithms=["HS256"],
+            issuer=JWT_ISSUER, audience=JWT_AUDIENCE,
+            options={"require": ["sub", "exp", "jti"]},
+        )
+        db.add(RevokedAccessToken(
+            jti=data["jti"],
+            user_id=u.id,
+            expires_at=datetime.fromtimestamp(data["exp"], tz=timezone.utc),
+        ))
+        db.commit()
     return {"logged_out": True}
 
 
 @router.post("/auth/password-reset/request")
-def password_reset_request(body: PasswordResetRequestIn, db: Session = Depends(get_db)):
+def password_reset_request(request: Request, body: PasswordResetRequestIn, db: Session = Depends(get_db)):
+    ip = client_ip(request)
+    ip_allowed, _ = increment_limited(db, "password-reset-ip", ip, PASSWORD_RESET_LIMIT)
+    if not ip_allowed:
+        raise HTTPException(429, "Too many password reset requests. Please try again later.")
     email = body.email.strip().lower()
     u = db.scalar(select(User).where(User.email == email))
     if u:
         raw, digest = make_refresh_token()
+        for old in db.scalars(select(PasswordResetToken).where(
+            PasswordResetToken.user_id == u.id,
+            PasswordResetToken.used_at.is_(None),
+        )):
+            old.used_at = datetime.now(timezone.utc)
         db.add(PasswordResetToken(
             user_id=u.id,
             token_hash=digest,
             expires_at=datetime.now(timezone.utc).replace(microsecond=0)
-            + timedelta(minutes=30),
+            + timedelta(minutes=PASSWORD_RESET_MINUTES),
         ))
         db.commit()
+        try:
+            deliver_password_reset(email, raw)
+        except Exception:
+            # The generic API response is intentional. Delivery errors are logged by
+            # infrastructure/monitoring without exposing reset tokens.
+            import logging
+            logging.getLogger("researchpilot.password_reset").exception(
+                "Password reset delivery failed for a registered account"
+            )
     return {"message": "If the account exists, password reset instructions have been sent."}
 
 
@@ -155,6 +188,11 @@ def password_reset_confirm(body: PasswordResetIn, db: Session = Depends(get_db))
         raise HTTPException(400, "The password reset link is invalid.")
     u.password_hash = hash_password(body.password)
     row.used_at = now
+    for reset in db.scalars(select(PasswordResetToken).where(
+        PasswordResetToken.user_id == u.id,
+        PasswordResetToken.used_at.is_(None),
+    )):
+        reset.used_at = now
     for token in db.scalars(select(RefreshToken).where(RefreshToken.user_id == u.id)):
         token.revoked_at = now
     db.commit()

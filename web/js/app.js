@@ -2,7 +2,7 @@
 import { api, state, signOut } from "./api.js";
 import { noticeBox } from "./components.js";
 import { bootMotion } from "./motion.js";
-import { renderLanding, renderAuth } from "./views-public.js?v=20261219";
+import { renderLanding, renderAuth, renderForgotPassword, renderResetPassword } from "./views-public.js?v=20261219";
 import { renderOverview, renderPapers, renderAnalyse } from "./views-workspace.js?v=20261219";
 import { renderPaperView, renderGapsHub } from "./views-paper.js?v=20261219";
 import { renderVenues, renderCompare, renderAvailability } from "./views-venues.js?v=20261219";
@@ -92,6 +92,8 @@ async function handleRoute() {
     if (route === "" || route === "top") return renderLanding(mainEl);
     if (route === "login") return state.token ? (location.hash = "#/overview") : renderAuth(mainEl, "login");
     if (route === "register") return state.token ? (location.hash = "#/overview") : renderAuth(mainEl, "register");
+    if (route === "forgot-password") return renderForgotPassword(mainEl);
+    if (route === "reset-password") return renderResetPassword(mainEl);
     if (route === "overview" || route === "dashboard") return await renderOverview(mainEl);
     if (route === "papers" || route === "library") return await renderPapers(mainEl);
     if (route === "analyse" || route === "upload") return renderAnalyse(mainEl);

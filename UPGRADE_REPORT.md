@@ -39,8 +39,9 @@ PostgreSQL is also supported through `DATABASE_URL`; migration operations are ad
 `ANTHROPIC_MODEL` defaults to `claude-sonnet-5-5`, verified against Anthropic's current public model documentation. Provider credentials remain server-only. LLM calls use timeout, retry, transient-error filtering, and jitter.
 
 ## Verification
-
-The available automated suite passed 21 tests on 2026-12-19. Migration was tested on a legacy-schema SQLite database and reached revision `20261219_01`.
+The expanded automated suite passes 37 tests at 77.18% measured app coverage on 2026-12-19.
+Migration is tested from both a fresh database and a legacy three-table SQLite database through revision `20261219_03`.
+The coverage gate is configured at 50%; a controlled temporary 90% gate with the Phase 11 security module removed produced the expected failure at 72.55%.
 
 ## Remaining limitations
 

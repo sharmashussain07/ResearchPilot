@@ -10,6 +10,18 @@ Open http://localhost:8000, create an account, upload a PDF/DOCX.
 Needs internet for related-paper search, venue search and status checks (OpenAlex + venue websites).
 Set `OPENALEX_MAILTO` (see `.env.example`) for OpenAlex's faster polite pool. Run tests: `pytest -q tests`.
 
+## Security configuration
+
+- Set `ENVIRONMENT=production` and a strong `SECRET_KEY` (at least 32 characters) in production.
+- Configure `TRUSTED_PROXIES` with exact proxy IP addresses or CIDR ranges. Never use wildcard trusted-proxy entries.
+- Authentication and password-reset counters are stored in database tables and survive restarts and multi-worker deployments.
+- Configure `SMTP_HOST`, `SMTP_PORT`, `SMTP_FROM`, and optional SMTP credentials to deliver password reset email. Without SMTP in development, the reset link is logged only by the server development logger.
+- Database setup is migration-only:
+  - `python -m alembic upgrade head`
+  - Back up `data/app.db` before upgrading an existing database.
+  - Start-up refuses to run against an unmigrated database.
+- Password reset links contain cryptographically random tokens; only SHA-256 token digests are persisted.
+
 ## What is implemented (PRD priorities)
 
 | PRD | Status |

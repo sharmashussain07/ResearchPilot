@@ -1,10 +1,11 @@
 """Submission-status checker. Conservative: anything unclear is 'Unverified'.
 Reads only the venue's own page, respects robots.txt, blocks private network addresses."""
 import ipaddress, re, socket
+import http.client
+import ssl
 from datetime import datetime, timezone, date
 from urllib.parse import urlparse, urljoin
 from urllib.robotparser import RobotFileParser
-import httpx
 from dateutil import parser as dparse
 
 UA = "ResearchPilotBot/1.0 (+status check for researchers)"
@@ -41,33 +42,92 @@ def _fetch(url, hops=3):
         p = urlparse(url)
         if p.scheme not in ("http", "https") or not p.hostname or not _safe_host(p.hostname):
             raise ValueError("URL is not a public http(s) address.")
-        with httpx.stream("GET", url, timeout=10, follow_redirects=False, headers={"User-Agent": UA}) as r:
-            if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
-                url = urljoin(url, r.headers["location"])
-                continue
-            r.raise_for_status()
-            content_length = r.headers.get("content-length")
-            if content_length and int(content_length) > 1_500_000:
+        port = p.port or (443 if p.scheme == "https" else 80)
+        literal_addresses = []
+        try:
+            literal = ipaddress.ip_address(p.hostname)
+            literal_addresses = [literal]
+        except ValueError:
+            resolved = socket.getaddrinfo(p.hostname, port, type=socket.SOCK_STREAM)
+            literal_addresses = [ipaddress.ip_address(item[4][0]) for item in resolved]
+        public_addresses = []
+        for address in literal_addresses:
+            if not (address.is_private or address.is_loopback or address.is_link_local
+                    or address.is_reserved or address.is_multicast or address.is_unspecified):
+                public_addresses.append(str(address))
+        if not public_addresses:
+            raise ValueError("URL is not a public http(s) address.")
+
+        # Pin the validated IP and never ask the system resolver again.
+        sock = None
+        last_error = None
+        for address in public_addresses:
+            try:
+                sock = socket.create_connection((address, port), timeout=10)
+                if p.scheme == "https":
+                    context = ssl.create_default_context()
+                    sock = context.wrap_socket(sock, server_hostname=p.hostname)
+                break
+            except Exception as e:
+                last_error = e
+        if sock is None:
+            raise ValueError(f"Could not connect to a validated public address: {last_error}")
+
+        conn = http.client.HTTPConnection(p.hostname, port, timeout=10)
+        conn.sock = sock
+        path = p.path or "/"
+        if p.query:
+            path += "?" + p.query
+        hostname = f"[{p.hostname}]" if ":" in p.hostname else p.hostname
+        default_port = 443 if p.scheme == "https" else 80
+        host_header = f"{hostname}:{port}" if port != default_port else hostname
+        conn.request("GET", path, headers={
+            "Host": host_header,
+            "User-Agent": UA,
+            "Accept-Encoding": "identity",
+        })
+        r = conn.getresponse()
+        status = r.status
+        location = r.getheader("location")
+        if status in (301, 302, 303, 307, 308) and location:
+            r.close()
+            conn.close()
+            url = urljoin(url, location)
+            continue
+        if status >= 400:
+            r.close()
+            conn.close()
+            raise ValueError(f"Venue returned HTTP {status}.")
+        content_length = r.getheader("content-length")
+        if content_length and int(content_length) > 1_500_000:
+            r.close()
+            conn.close()
+            raise ValueError("Response is larger than 1.5 MB.")
+        chunks = []
+        total = 0
+        while True:
+            chunk = r.read(64 * 1024)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > 1_500_000:
+                r.close()
+                conn.close()
                 raise ValueError("Response is larger than 1.5 MB.")
-            chunks = []
-            total = 0
-            for chunk in r.iter_bytes():
-                total += len(chunk)
-                if total > 1_500_000:
-                    raise ValueError("Response is larger than 1.5 MB.")
-                chunks.append(chunk)
-            return url, b"".join(chunks).decode(r.encoding or "utf-8", errors="replace")
+            chunks.append(chunk)
+        r.close()
+        conn.close()
+        return url, b"".join(chunks).decode(r.headers.get_content_charset() or "utf-8", errors="replace")
     raise ValueError("Too many redirects.")
 
 
 def _robots_ok(url):
     p = urlparse(url)
     try:
-        r = httpx.get(f"{p.scheme}://{p.netloc}/robots.txt", timeout=6, headers={"User-Agent": UA})
-        if r.status_code >= 400:
-            return True
+        robots_url = f"{p.scheme}://{p.netloc}/robots.txt"
+        _, body = _fetch(robots_url)
         rp = RobotFileParser()
-        rp.parse(r.text.splitlines())
+        rp.parse(body.splitlines())
         return rp.can_fetch(UA, url)
     except Exception:
         return True
