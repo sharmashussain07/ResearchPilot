@@ -1,17 +1,23 @@
+import hashlib
 import uuid
-from datetime import date
+import zipfile
+from io import BytesIO
+from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File
+from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Request
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from . import analysis, llm
 from .config import UPLOAD_DIR, MAX_UPLOAD_MB, ALLOWED_EXT
 from .db import get_db
-from .models import User, Paper, PaperVersion, AnalysisRun, Submission, SubmissionHistory
+from .models import (User, Paper, PaperVersion, AnalysisRun, Submission, SubmissionHistory,
+                     RefreshToken, PasswordResetToken)
 from .parsing import parse_manuscript
 from .schemas import AnalyzeRequest
-from .security import hash_password, verify_password, make_token, current_user
+from .security import (hash_password, verify_password, make_token, current_user,
+                       record_login_failure, clear_login_failures, login_delay,
+                       make_refresh_token, refresh_expiry)
 
 router = APIRouter(prefix="/api")
 STATUSES = ["Planned", "Preparing", "Submitted", "Under review", "Revision requested", "Accepted", "Rejected", "Published"]
@@ -27,6 +33,19 @@ class RegisterIn(BaseModel):
 
 class LoginIn(BaseModel):
     email: str
+    password: str
+
+
+class RefreshIn(BaseModel):
+    refresh_token: str
+
+
+class PasswordResetRequestIn(BaseModel):
+    email: str
+
+
+class PasswordResetIn(BaseModel):
+    token: str
     password: str
 
 
@@ -52,15 +71,94 @@ def register(body: RegisterIn, db: Session = Depends(get_db)):
         raise HTTPException(409, "An account with this email already exists.")
     u = User(email=email, password_hash=hash_password(body.password), name=body.name.strip(), interests=body.interests)
     db.add(u); db.commit()
-    return {"token": make_token(u.id), "user": user_out(u)}
+    raw, digest = make_refresh_token()
+    db.add(RefreshToken(user_id=u.id, token_hash=digest, expires_at=refresh_expiry()))
+    db.commit()
+    return {"token": make_token(u.id), "refresh_token": raw, "user": user_out(u)}
 
 
 @router.post("/auth/login")
-def login(body: LoginIn, db: Session = Depends(get_db)):
+def login(request: Request, body: LoginIn, db: Session = Depends(get_db)):
+    ip = request.headers.get("x-forwarded-for", request.client.host if request.client else "unknown").split(",")[0].strip()
+    email = body.email.strip().lower()
+    keys = [f"ip:{ip}", f"user:{email}"]
+    delay = max(login_delay(k) for k in keys)
+    if delay:
+        raise HTTPException(429, "Too many login attempts. Please try again later.")
     u = db.scalar(select(User).where(User.email == body.email.strip().lower()))
     if not u or not verify_password(body.password, u.password_hash):
+        for key in keys:
+            record_login_failure(key)
         raise HTTPException(401, "Email or password is incorrect.")
-    return {"token": make_token(u.id), "user": user_out(u)}
+    for key in keys:
+        clear_login_failures(key)
+    raw, digest = make_refresh_token()
+    db.add(RefreshToken(user_id=u.id, token_hash=digest, expires_at=refresh_expiry()))
+    db.commit()
+    return {"token": make_token(u.id), "refresh_token": raw, "user": user_out(u)}
+
+
+@router.post("/auth/refresh")
+def refresh(body: RefreshIn, db: Session = Depends(get_db)):
+    digest = hashlib.sha256(body.refresh_token.encode()).hexdigest()
+    row = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest))
+    now = datetime.now(timezone.utc)
+    expires = row.expires_at if row and row.expires_at.tzinfo else (row.expires_at.replace(tzinfo=timezone.utc) if row else now)
+    if not row or row.revoked_at or expires <= now:
+        raise HTTPException(401, "Session expired. Sign in again.")
+    row.revoked_at = now
+    raw, new_digest = make_refresh_token()
+    row.replaced_by_hash = new_digest
+    db.add(RefreshToken(user_id=row.user_id, token_hash=new_digest, expires_at=refresh_expiry()))
+    db.commit()
+    return {"token": make_token(row.user_id), "refresh_token": raw}
+
+
+@router.post("/auth/logout")
+def logout(body: RefreshIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
+    digest = hashlib.sha256(body.refresh_token.encode()).hexdigest()
+    row = db.scalar(select(RefreshToken).where(RefreshToken.token_hash == digest, RefreshToken.user_id == u.id))
+    if row:
+        row.revoked_at = datetime.now(timezone.utc)
+        db.commit()
+    return {"logged_out": True}
+
+
+@router.post("/auth/password-reset/request")
+def password_reset_request(body: PasswordResetRequestIn, db: Session = Depends(get_db)):
+    email = body.email.strip().lower()
+    u = db.scalar(select(User).where(User.email == email))
+    if u:
+        raw, digest = make_refresh_token()
+        db.add(PasswordResetToken(
+            user_id=u.id,
+            token_hash=digest,
+            expires_at=datetime.now(timezone.utc).replace(microsecond=0)
+            + timedelta(minutes=30),
+        ))
+        db.commit()
+    return {"message": "If the account exists, password reset instructions have been sent."}
+
+
+@router.post("/auth/password-reset/confirm")
+def password_reset_confirm(body: PasswordResetIn, db: Session = Depends(get_db)):
+    if len(body.password) < 8:
+        raise HTTPException(400, "Use a password of at least 8 characters.")
+    digest = hashlib.sha256(body.token.encode()).hexdigest()
+    row = db.scalar(select(PasswordResetToken).where(PasswordResetToken.token_hash == digest))
+    now = datetime.now(timezone.utc)
+    expires = row.expires_at if row and row.expires_at.tzinfo else (row.expires_at.replace(tzinfo=timezone.utc) if row else now)
+    if not row or row.used_at or expires <= now:
+        raise HTTPException(400, "The password reset link is invalid or expired.")
+    u = db.get(User, row.user_id)
+    if not u:
+        raise HTTPException(400, "The password reset link is invalid.")
+    u.password_hash = hash_password(body.password)
+    row.used_at = now
+    for token in db.scalars(select(RefreshToken).where(RefreshToken.user_id == u.id)):
+        token.revoked_at = now
+    db.commit()
+    return {"reset": True}
 
 
 @router.get("/me")
@@ -121,13 +219,56 @@ async def ingest(file: UploadFile) -> tuple[Path, str]:
     ext = Path(safe_name).suffix.lower()
     if ext not in ALLOWED_EXT:
         raise HTTPException(400, "Only PDF and DOCX files are supported.")
-    data = await file.read()
-    if len(data) > MAX_UPLOAD_MB * 1024 * 1024:
-        raise HTTPException(413, f"File is larger than {MAX_UPLOAD_MB} MB.")
-    if (ext == ".pdf" and not data.startswith(b"%PDF")) or (ext == ".docx" and not data.startswith(b"PK")):
-        raise HTTPException(400, "The file content does not match its extension.")
+    max_bytes = MAX_UPLOAD_MB * 1024 * 1024
     path = UPLOAD_DIR / f"{uuid.uuid4().hex}{ext}"
-    path.write_bytes(data)
+    total = 0
+    try:
+        with path.open("wb") as out:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(413, f"File is larger than {MAX_UPLOAD_MB} MB.")
+                out.write(chunk)
+        with path.open("rb") as probe:
+            magic = probe.read(4)
+    except HTTPException:
+        path.unlink(missing_ok=True)
+        raise
+    except Exception:
+        path.unlink(missing_ok=True)
+        raise HTTPException(400, "The upload could not be read.")
+    if (ext == ".pdf" and magic != b"%PDF") or (ext == ".docx" and magic != b"PK\x03\x04"):
+        path.unlink(missing_ok=True)
+        raise HTTPException(400, "The file content does not match its extension.")
+    if ext == ".docx":
+        try:
+            with zipfile.ZipFile(str(path), "r") as zf:
+                infos = zf.infolist()
+                if len(infos) > 1000:
+                    raise ValueError("Too many archive entries.")
+                unpacked = 0
+                for info in infos:
+                    name = info.filename.replace("\\", "/")
+                    if name.startswith("/") or ".." in Path(name).parts:
+                        raise ValueError("Unsafe archive path.")
+                    if info.file_size > 20 * 1024 * 1024:
+                        raise ValueError("Archive entry is too large.")
+                    if info.compress_size and info.file_size / info.compress_size > 100:
+                        raise ValueError("Suspicious compression ratio.")
+                    unpacked += info.file_size
+                    if unpacked > 50 * 1024 * 1024:
+                        raise ValueError("Archive expands beyond the size limit.")
+                    if info.filename == "[Content_Types].xml":
+                        continue
+                required = {"[Content_Types].xml", "word/document.xml"}
+                if not required.issubset({i.filename for i in infos}):
+                    raise ValueError("DOCX document structure is missing.")
+        except (zipfile.BadZipFile, ValueError) as e:
+            path.unlink(missing_ok=True)
+            raise HTTPException(400, f"Invalid or unsafe DOCX archive: {str(e)}")
     return path, safe_name
 
 

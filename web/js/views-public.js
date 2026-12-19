@@ -234,8 +234,11 @@ export function renderAuth(main, mode = "login") {
         api(isReg ? "/auth/register" : "/auth/login", { method: "POST", json: body })
       );
       state.token = res.token;
+      state.refreshToken = res.refresh_token || null;
       state.user = res.user;
       localStorage.setItem("rp_token", res.token);
+      if (res.refresh_token) localStorage.setItem("rp_refresh_token", res.refresh_token);
+      else localStorage.removeItem("rp_refresh_token");
       if (state.navCallback) state.navCallback();
       toast(isReg ? "Workspace created." : "Signed in.", "success");
       location.hash = "#/overview";

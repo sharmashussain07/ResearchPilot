@@ -1,5 +1,6 @@
 import json
 import os
+import secrets
 from pathlib import Path
 
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -30,7 +31,20 @@ UPLOAD_DIR = DATA_DIR / "uploads"
 DATA_DIR.mkdir(exist_ok=True)
 UPLOAD_DIR.mkdir(exist_ok=True)
 
-SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me-in-production-32b")
+ENVIRONMENT = os.getenv("ENVIRONMENT", "development").strip().lower()
+_configured_secret = os.getenv("SECRET_KEY", "").strip()
+_unsafe_secrets = {"", "change-me", "change-me-to-a-long-random-string",
+                   "dev-secret-change-me-in-production-32b", "secret", "secret-key"}
+if ENVIRONMENT == "production":
+    if not _configured_secret or len(_configured_secret) < 32 or _configured_secret.lower() in _unsafe_secrets:
+        raise RuntimeError("Production startup requires a strong SECRET_KEY environment variable.")
+    SECRET_KEY = _configured_secret
+else:
+    SECRET_KEY = _configured_secret if len(_configured_secret) >= 32 else secrets.token_urlsafe(48)
+JWT_ISSUER = os.getenv("JWT_ISSUER", "researchpilot")
+JWT_AUDIENCE = os.getenv("JWT_AUDIENCE", "researchpilot-web")
+ACCESS_TOKEN_MINUTES = int(os.getenv("ACCESS_TOKEN_MINUTES", "30"))
+REFRESH_TOKEN_DAYS = int(os.getenv("REFRESH_TOKEN_DAYS", "7"))
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DATA_DIR / 'app.db'}")
 OPENALEX_MAILTO = os.getenv("OPENALEX_MAILTO", "")
 SEMANTIC_SCHOLAR_API_KEY = os.getenv("SEMANTIC_SCHOLAR_API_KEY", "")
@@ -46,7 +60,7 @@ OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
 OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
 OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
-ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-20250514")
+ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-5-5")
 LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "60"))
 LLM_MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "2"))
 LLM_MAX_CHARS = int(os.getenv("LLM_MAX_CHARS", "38000"))

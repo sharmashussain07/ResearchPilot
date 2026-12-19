@@ -2,6 +2,7 @@
 
 export const state = {
   token: localStorage.getItem("rp_token"),
+  refreshToken: localStorage.getItem("rp_refresh_token"),
   user: null,
   compare: new Map(),
   venueCache: new Map(),
@@ -38,6 +39,15 @@ export const esc = (s) =>
     '"': "&quot;",
     "'": "&#39;",
   }[c]));
+
+export function safeHttpUrl(value) {
+  try {
+    const u = new URL(String(value || ""), window.location.origin);
+    return u.protocol === "http:" || u.protocol === "https:" ? u.href : "";
+  } catch {
+    return "";
+  }
+}
 
 export function fmtRelative(iso) {
   if (!iso) return "unknown";
@@ -80,11 +90,25 @@ export function saveRecentCheck(checkItem) {
   } catch { /* ignore storage errors */ }
 }
 
-export function signOut(redirect = true) {
+export async function signOut(redirect = true) {
+  if (state.refreshToken) {
+    try {
+      await fetch("/api/auth/logout", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(state.token ? { Authorization: "Bearer " + state.token } : {}),
+        },
+        body: JSON.stringify({ refresh_token: state.refreshToken }),
+      });
+    } catch { /* local sign-out is still enforced */ }
+  }
   state.token = null;
+  state.refreshToken = null;
   state.user = null;
   state.latestPaperId = null;
   localStorage.removeItem("rp_token");
+  localStorage.removeItem("rp_refresh_token");
   if (state.navCallback) state.navCallback();
   if (redirect) location.hash = "#/";
 }
@@ -99,8 +123,29 @@ export async function api(path, opts = {}) {
   }
   const res = await fetch("/api" + path, { ...opts, headers, body });
   const data = await res.json().catch(() => ({}));
+  if (res.status === 401 && state.refreshToken && !path.startsWith("/auth/")) {
+    try {
+      const refreshRes = await fetch("/api/auth/refresh", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ refresh_token: state.refreshToken }),
+      });
+      const refreshed = await refreshRes.json();
+      if (refreshRes.ok && refreshed.token && refreshed.refresh_token) {
+        state.token = refreshed.token;
+        state.refreshToken = refreshed.refresh_token;
+        localStorage.setItem("rp_token", state.token);
+        localStorage.setItem("rp_refresh_token", state.refreshToken);
+        headers.Authorization = "Bearer " + state.token;
+        const retried = await fetch("/api" + path, { ...opts, headers, body });
+        const retriedData = await retried.json().catch(() => ({}));
+        if (!retried.ok) throw new Error(typeof retriedData.detail === "string" ? retriedData.detail : "Request failed.");
+        return retriedData;
+      }
+    } catch { /* fall through to signed-out state */ }
+  }
   if (res.status === 401 && state.token && !path.startsWith("/auth/")) {
-    signOut(false);
+    await signOut(false);
     location.hash = "#/login";
     throw new Error("Session expired. Please sign in again.");
   }

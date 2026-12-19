@@ -1,6 +1,6 @@
 /* Find Publication Venues, Side-by-Side Comparison & Availability Checker */
-import { api, state, esc, fmtDateTime, fmtRelative, saveRecentCheck, withBusy } from "./api.js";
-import { chip, mbar, pageHero, emptyBox, loadingBox, noticeBox, toast } from "./components.js";
+import { api, state, esc, safeHttpUrl, fmtDateTime, fmtRelative, saveRecentCheck, withBusy } from "./api.js";
+import { chip, mbar, pageHero, emptyBox, loadingBox, noticeBox, toast, openModal } from "./components.js";
 import { animateView } from "./motion.js";
 
 const COMP_KEYS = [
@@ -18,6 +18,7 @@ export function renderVenueCard(v, paper = null, rank = 1) {
   const isConf = v.type === "conference";
   const inCmp = state.compare.has(v.id);
   const rankStr = String(rank).padStart(2, "0");
+  const homepage = safeHttpUrl(v.homepage);
 
   return `
     <li class="rp-venue-card ${isConf ? "is-c" : ""}" data-vid="${esc(v.id)}">
@@ -102,10 +103,11 @@ export function renderVenueCard(v, paper = null, rank = 1) {
         </details>
 
         <div class="rp-venue-actions">
-          <button class="pill sm" type="button" data-vact="check" ${v.homepage ? "" : "disabled"}>Check status</button>
+          <button class="pill sm" type="button" data-vact="check" ${homepage ? "" : "disabled"}>Check status</button>
+          ${paper ? `<button class="pill sm" type="button" data-vact="scope">Scope guidance</button>` : ""}
           <button class="pill sm" type="button" data-vact="cmp">${inCmp ? "Remove compare" : "Add to compare"}</button>
           <button class="pill sm" type="button" data-vact="track">Add to tracker</button>
-          ${v.homepage ? `<a class="ghost small" href="${esc(v.homepage)}" target="_blank" rel="noopener">Official website <span>&nearr;</span></a>` : ""}
+          ${homepage ? `<a class="ghost small" href="${esc(homepage)}" target="_blank" rel="noopener noreferrer">Official website <span>&nearr;</span></a>` : ""}
         </div>
       </div>
     </li>
@@ -134,6 +136,7 @@ export function wireVenueActions(root, paper, reloadFn) {
     }
     if (act === "track") {
       try {
+        const portalUrl = safeHttpUrl(v.homepage);
         await withBusy(b, "Adding…", () =>
           api("/submissions", {
             method: "POST",
@@ -142,7 +145,7 @@ export function wireVenueActions(root, paper, reloadFn) {
               version_no: paper?.latest?.version_no ?? null,
               venue_name: v.name,
               venue_key: v.id,
-              portal_url: v.homepage || "",
+              portal_url: portalUrl,
               status: "Planned",
             },
           })
@@ -150,10 +153,40 @@ export function wireVenueActions(root, paper, reloadFn) {
         toast("Added to Submission Tracker.", "success");
       } catch (err) { toast(err.message, "error"); }
     }
+    if (act === "scope" && paper) {
+      try {
+        const report = await withBusy(b, "Assessing…", () =>
+          api(`/papers/${paper.id}/scope-guidance?venue_id=${encodeURIComponent(id)}`)
+        );
+        const recs = (report.recommendations || []).map((r) => `
+          <section class="panel mb-3" style="padding:14px">
+            <strong>${esc(r.section)}</strong>
+            <span class="xs muted"> · ${esc(r.priority)} priority · ${esc(r.confidence)} confidence</span>
+            <p class="small mb-2">${esc(r.issue)}</p>
+            ${r.manuscript_evidence ? `<p class="ev-quote">&ldquo;${esc(r.manuscript_evidence)}&rdquo;</p>` : ""}
+            <p class="small mb-1"><strong>Suggested correction:</strong> ${esc(r.suggested_correction)}</p>
+            <p class="xs muted mb-0">Why: ${esc(r.why)} Human verification required.</p>
+          </section>
+        `).join("") || `<p class="small muted">No section-specific recommendation was supported by the available evidence.</p>`;
+        openModal({
+          title: `Scope improvement: ${v.name}`,
+          wide: true,
+          bodyHtml: `
+            <p class="small"><strong>${report.scope_score ?? "—"} / 100</strong> scope score · ${esc(report.confidence)} confidence</p>
+            <p class="xs muted">${esc(report.assessment_limitations?.join(" "))}</p>
+            <p class="label muted">Matching research areas</p>
+            <p class="small">${(report.matching_research_areas || []).map(esc).join(", ") || "None identified"}</p>
+            ${recs}
+          `,
+        });
+      } catch (err) { toast(err.message, "error"); }
+    }
     if (act === "check") {
       try {
+        const homepage = safeHttpUrl(v.homepage);
+        if (!homepage) throw new Error("The venue website URL is invalid.");
         const res = await withBusy(b, "Checking…", () =>
-          api("/venues/check", { method: "POST", json: { venue_id: id, url: v.homepage } })
+          api("/venues/check", { method: "POST", json: { venue_id: id, url: homepage } })
         );
         saveRecentCheck({ venue_id: id, venue_name: v.name, ...res });
         toast(`Status: ${res.status}`, "success");

@@ -1,13 +1,15 @@
 from fastapi import APIRouter, Depends, HTTPException
+from datetime import datetime, timezone, timedelta
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 from . import scholarly, availability, matching, embeddings, gaps as gap_engine
 from .analysis import words
 from .db import get_db
-from .models import User, AvailabilityCheck
+from .models import User, AvailabilityCheck, ScopeEvaluation
 from .routes_core import get_paper
 from .security import current_user
+from .scope import evaluate as evaluate_scope
 
 router = APIRouter(prefix="/api")
 
@@ -145,6 +147,89 @@ def recommend(pid: int, type: str = "any", u: User = Depends(current_user), db: 
         "readiness_used": readiness,
         "queries": rel["queries"],
         "note": "Suitability is a match score, not an acceptance probability.",
+    }
+
+
+@router.get("/papers/{pid}/scope-guidance")
+def scope_guidance(
+    pid: int,
+    venue_id: str,
+    u: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    p = get_paper(db, u, pid)
+    v = p.versions[-1]
+    if v.status not in ("Ready", "Needs attention"):
+        raise HTTPException(409, "The manuscript has not been extracted successfully.")
+    venues = _wrap(scholarly.get_sources, [venue_id])
+    if not venues:
+        raise HTTPException(404, "Venue metadata was not found.")
+    venue = venues[0]
+    cached = db.scalar(
+        select(ScopeEvaluation)
+        .where(ScopeEvaluation.paper_id == p.id, ScopeEvaluation.version_id == v.id,
+               ScopeEvaluation.venue_id == venue_id)
+        .order_by(ScopeEvaluation.created_at.desc())
+    )
+    if cached:
+        checked = cached.created_at
+        if checked.tzinfo is None:
+            checked = checked.replace(tzinfo=timezone.utc)
+        if datetime.now(timezone.utc) - checked < timedelta(hours=24):
+            return cached.report
+
+    ctx = {
+        "text": v.text,
+        "sections": v.sections,
+        "title": p.title,
+        "abstract": p.abstract,
+        "keywords": p.keywords,
+    }
+    report = evaluate_scope(ctx, venue)
+    row = ScopeEvaluation(
+        paper_id=p.id,
+        version_id=v.id,
+        venue_id=venue_id,
+        venue_name=venue.get("name", ""),
+        official_url=venue.get("homepage", "") or "",
+        verification_status=report["official_source"]["verification_status"],
+        verified_at=datetime.now(timezone.utc) if venue.get("homepage") else None,
+        score=report["scope_score"],
+        coverage=report["coverage"],
+        report=report,
+    )
+    db.add(row)
+    db.commit()
+    return report
+
+
+@router.get("/papers/{pid}/scope-guidance/compare")
+def compare_scope_guidance(
+    pid: int,
+    venue_id: str,
+    u: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    p = get_paper(db, u, pid)
+    rows = db.scalars(
+        select(ScopeEvaluation)
+        .where(ScopeEvaluation.paper_id == p.id, ScopeEvaluation.venue_id == venue_id)
+        .order_by(ScopeEvaluation.created_at)
+    ).all()
+    if len(rows) < 2:
+        raise HTTPException(409, "At least two manuscript versions must have scope assessments.")
+    previous, latest = rows[-2], rows[-1]
+    ps, ls = previous.report or {}, latest.report or {}
+    pm, lm = set(ps.get("matching_research_areas", []) or []), set(ls.get("matching_research_areas", []) or [])
+    return {
+        "previous_score": previous.score,
+        "latest_score": latest.score,
+        "score_change": None if previous.score is None or latest.score is None else latest.score - previous.score,
+        "corrected_alignment_areas": sorted(lm - pm),
+        "remaining_mismatched_areas": sorted(set(ls.get("mismatched_or_missing_areas", []) or [])),
+        "previous_report": ps,
+        "latest_report": ls,
+        "evidence_note": "Score changes are reported only from current manuscript and venue evidence.",
     }
 
 
