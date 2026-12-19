@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <meta name="theme-color" content="#e7e5df">
+  <title>ResearchPilot — Evidence-Backed Research Evaluation &amp; Publication Assistant</title>
+  <meta name="description" content="Evaluate your manuscript, discover relevant research, identify suitable publication venues and prepare for submission with evidence-backed AI assistance.">
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;700&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/css/tokens.css">
+  <link rel="stylesheet" href="/css/components.css">
+  <link rel="stylesheet" href="/css/style.css">
+  <script>
+    /* Progressive enhancement: enable scroll motion only when allowed; fall back to static if motion.js fails */
+    if (!matchMedia("(prefers-reduced-motion: reduce)").matches && "IntersectionObserver" in window) {
+      document.documentElement.classList.add("motion");
+      setTimeout(function () { if (!window.__motionReady) document.documentElement.classList.remove("motion"); }, 2500);
+    }
+  </script>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23e7e5df'/%3E%3Cpath d='M8 5h11l5 5v17H8z' fill='none' stroke='%231b1c1f' stroke-width='2'/%3E%3Cpath d='M19 5v5h5M11.5 15h9M11.5 19.5h6' stroke='%231b1c1f' stroke-width='2' stroke-linecap='square'/%3E%3C/svg%3E">
+</head>
+<body>
+  <div class="progress" id="scrollProgress" aria-hidden="true"></div>
+  <a class="skip" href="#main">Skip to content</a>
+
+  <header class="rp-header" id="topbar">
+    <div class="wrap rp-header-in">
+      <a class="brand" href="#/" aria-label="ResearchPilot home">RESEARCHPILOT<span class="dot-mark">.</span></a>
+
+      <button class="menu-btn" id="menuBtn" type="button" aria-label="Toggle navigation menu" aria-expanded="false" aria-controls="mainNav">
+        Menu
+      </button>
+
+      <nav class="nav" id="mainNav" aria-label="Main navigation"></nav>
+    </div>
+  </header>
+
+  <main id="main" tabindex="-1"></main>
+
+  <footer class="foot" role="contentinfo">
+    <div class="wrap">
+      <div class="rp-footer-mark" aria-hidden="true">RESEARCHPILOT.</div>
+      <div class="foot-row">
+        <span class="small muted">Evidence-backed research decision support. Not peer review. Not acceptance probability. Manuscripts remain private to your account.</span>
+        <div class="foot-links">
+          <a href="#/overview">Overview</a>
+          <a href="#/papers">My Papers</a>
+          <a href="#/analyse">Analyse Paper</a>
+          <a href="#/venues">Find Venues</a>
+          <a href="#/gaps">Research Gaps</a>
+          <a href="#/tracker">Submission Tracker</a>
+          <a href="#top" id="backToTop">Back to top &uarr;</a>
+        </div>
+      </div>
+    </div>
+  </footer>
+
+  <div id="modalRoot" class="modal-root" hidden aria-hidden="true"></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" aria-atomic="true"></div>
+
+  <script type="module" src="/js/app.js?v=20261219"></script>
+</body>
+</html>

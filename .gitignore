@@ -1,0 +1,38 @@
+# Secrets & local configuration
+.env
+.env.*
+!.env.example
+
+# Python caches & virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+env/
+*.egg-info/
+dist/
+build/
+
+# Testing & coverage
+.pytest_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Local databases, vector stores & uploaded user manuscripts
+*.db
+*.sqlite
+data/*.db
+data/*.sqlite
+data/*.sqlite3
+data/chroma/
+data/uploads/*
+!data/.gitkeep
+!data/uploads/.gitkeep
+
+# IDE & OS artifacts
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

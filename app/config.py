@@ -1,0 +1,84 @@
+import json
+import os
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+
+
+def _load_dotenv(path: Path):
+    """Lightweight .env loader (never overrides already-set environment variables)."""
+    if not path.is_file():
+        return
+    try:
+        for raw in path.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            k = k.strip()
+            v = v.strip().strip('"').strip("'")
+            if k and k not in os.environ:
+                os.environ[k] = v
+    except Exception:
+        pass
+
+
+_load_dotenv(BASE_DIR / ".env")
+
+DATA_DIR = BASE_DIR / "data"
+UPLOAD_DIR = DATA_DIR / "uploads"
+DATA_DIR.mkdir(exist_ok=True)
+UPLOAD_DIR.mkdir(exist_ok=True)
+
+SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me")
+DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DATA_DIR / 'app.db'}")
+OPENALEX_MAILTO = os.getenv("OPENALEX_MAILTO", "")
+SEMANTIC_SCHOLAR_API_KEY = os.getenv("SEMANTIC_SCHOLAR_API_KEY", "")
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "15"))
+ALLOWED_EXT = {".pdf", ".docx"}
+TOKEN_HOURS = 24 * 7
+
+# LLM provider configuration (keys are strictly server-side; never exposed to clients)
+LLM_PROVIDER = os.getenv("LLM_PROVIDER", "auto").strip().lower()  # auto|gemini|openai|anthropic|rules
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY", "")
+GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY", "")
+OPENAI_BASE_URL = os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1").rstrip("/")
+OPENAI_MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
+ANTHROPIC_MODEL = os.getenv("ANTHROPIC_MODEL", "claude-sonnet-4-20250514")
+LLM_TIMEOUT_SECONDS = float(os.getenv("LLM_TIMEOUT_SECONDS", "60"))
+LLM_MAX_RETRIES = int(os.getenv("LLM_MAX_RETRIES", "2"))
+LLM_MAX_CHARS = int(os.getenv("LLM_MAX_CHARS", "38000"))
+
+# Configurable readiness weights (internal indicators, NOT validated predictors of acceptance)
+DEFAULT_READINESS_WEIGHTS = {
+    "problem": 20,      # Clarity
+    "novelty": 20,      # Novelty & contribution
+    "methodology": 20,  # Methodology
+    "experiments": 20,  # Experiments & results
+    "structure": 10,    # Structure & formatting
+    "literature": 10,   # Literature review
+}
+
+
+def _parse_weights():
+    raw = os.getenv("READINESS_WEIGHTS", "").strip()
+    if not raw:
+        return dict(DEFAULT_READINESS_WEIGHTS)
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict) and all(k in parsed for k in DEFAULT_READINESS_WEIGHTS):
+            return {k: max(0, float(parsed[k])) for k in DEFAULT_READINESS_WEIGHTS}
+    except Exception:
+        pass
+    return dict(DEFAULT_READINESS_WEIGHTS)
+
+
+READINESS_WEIGHTS = _parse_weights()
+SUITABILITY_WEIGHTS = {
+    "scope": 35, "readiness": 20, "contribution_fit": 15,
+    "formatting": 15, "availability": 15,
+}
+AVAILABILITY_FRESHNESS_HOURS = 24
+ANALYSIS_VERSION = "ai-2.0"

@@ -1,0 +1,56 @@
+/* ResearchPilot Design Tokens — Editorial Parchment & Ink System
+   Single-typeface (Inter) design with flat surfaces, hairline grids,
+   a gradient hero sphere, and colour reserved for data and active states. */
+:root {
+  /* Core Palette (warm parchment & deep slate ink) */
+  --parchment: #e7e5df;
+  --ink: #1b1c1f;
+  --paper: #ffffff;
+  --ash: #c2c0ba;
+  --stone: #d1cfc8;
+  --ink-2: #38393e;
+  --muted: #666561;
+  --line: #c2c0ba;
+  --line-soft: #dedcd6;
+
+  /* Hero Gradient Orb */
+  --sphere: radial-gradient(circle at 28% 32%, #ffffff 0%, #7bb2de 32%, #d96b98 68%, #e8b532 100%);
+
+  /* Accents (drawn from sphere, used sparingly for data & active states) */
+  --sky: #5aa3dc;
+  --rose: #e9579b;
+  --sun: #f2b705;
+  --green: #2c7a57;
+  --green-bg: #d9eadf;
+  --accent: #2f6fb5;
+  --accent-bg: #dfe9f3;
+
+  /* Semantic Verdicts (muted editorial tones) */
+  --low: #2c7a57;
+  --low-bg: #d9eadf;
+  --cau: #8f6514;
+  --cau-bg: #efe7d4;
+  --high: #a6423a;
+  --high-bg: #f1dfdb;
+  --unk: #8d8c88;
+  --unk-bg: #e9e8e4;
+
+  /* Typography — Inter throughout, regular-weight uppercase display headings */
+  --font: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+
+  --t-caption: 12px;
+  --t-body-sm: 15px;
+  --t-body: 17px;
+  --t-sub: 32px;
+  --t-h-sm: 44px;
+  --t-h: 68px;
+  --t-display: 96px;
+
+  /* Layout & Spacing */
+  --max: 1400px;
+  --pad: clamp(20px, 3vw, 46px);
+  --gap: 19px;
+  --sec: clamp(52px, 6vw, 88px);
+  --r: 6px;
+}
