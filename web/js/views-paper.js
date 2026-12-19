@@ -1,8 +1,8 @@
 /* Paper Workspace: Readiness Report, Literature, Research Gaps, Venues, Reviewer & Versions */
 import { api, state, DIMENSION_NOTES, esc, fmtDate, fmtRelative, uploadWithProgress, withBusy } from "./api.js";
-import { chip, mbar, sphereMarkup, emptyBox, loadingBox, noticeBox, confirmDialog, toast } from "./components.js";
+import { chip, mbar, sphereMarkup, sideRingsMarkup, emptyBox, loadingBox, noticeBox, confirmDialog, toast } from "./components.js";
 import { renderVenueCard, wireVenueActions } from "./views-venues.js";
-import { animateView } from "./motion.js";
+import { animateView, registerMotionCleanup } from "./motion.js";
 
 function checkMeta(passed) {
   if (passed === true) return { label: "Pass", tone: "low", dot: "pass" };
@@ -23,6 +23,7 @@ export async function renderPaperView(main, paperId, tab = "report") {
       ["venues", "Find Venues"],
       ["reviewer", "Reviewer Questions"],
       ["details", "Versions & Details"],
+      ["results", "Results"],
     ];
 
     main.innerHTML = `
@@ -61,6 +62,7 @@ export async function renderPaperView(main, paperId, tab = "report") {
     if (tab === "gaps") return renderGaps(p, pane);
     if (tab === "venues") return renderPaperVenues(p, pane);
     if (tab === "reviewer") return renderReviewer(p, pane);
+    if (tab === "results") return renderResults(p, pane);
     return renderDetails(p, pane, () => renderPaperView(main, paperId, "details"));
   } catch (err) {
     main.innerHTML = `<div class="wrap mt-8">${noticeBox(esc(err.message), "high", "Paper not found.")} <a class="pill sm mt-2" href="#/papers">Back to My Papers</a></div>`;
@@ -860,6 +862,582 @@ function renderDetails(p, pane, reload) {
     toast("Manuscript deleted.", "success");
     location.hash = "#/papers";
   };
+}
+
+/* ---------- 7. Consolidated Results Dashboard (Editorial Academic Presentation) */
+function _bandTone(score) {
+  if (score === null || score === undefined) return "unk";
+  if (score >= 75) return "low";
+  if (score >= 50) return "cau";
+  return "high";
+}
+
+function _resultsComparisonTableHtml(p, relRes, gapsRes, venuesRes) {
+  const r = p.latest?.report;
+  const cats = r?.categories || [];
+  const works = relRes.status === "fulfilled" ? (relRes.value?.works || []) : [];
+  const gaps = gapsRes.status === "fulfilled" ? (gapsRes.value?.gaps || []) : [];
+  const vs = venuesRes.status === "fulfilled" ? (venuesRes.value?.venues || []) : [];
+  const topVenue = vs[0];
+
+  if (!r && !works.length && !gaps.length && !vs.length) {
+    return emptyBox({
+      title: "No evaluation results yet",
+      message: "Run the Readiness Report or open Related Papers / Find Venues to populate this evaluation table.",
+      actionHtml: `<a class="pill solid sm" href="#/paper/${p.id}/report">Run Readiness Analysis &rarr;</a>`,
+    });
+  }
+
+  return `
+    <div class="rp-fig-card mb-6">
+      <div class="tablewrap bare">
+        <table class="rp-data-table rp-eval-table">
+          <thead>
+            <tr>
+              <th>Evaluation Dimension</th>
+              <th>Module</th>
+              <th class="num">Passing / Evidence</th>
+              <th>Score Indicator</th>
+              <th class="num">Score</th>
+              <th>Band / Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${r ? `
+              <tr style="background:rgba(27,28,31,0.03)">
+                <td><strong>Overall Manuscript Readiness</strong></td>
+                <td class="xs muted">${esc(r.engine || r.analysis_version || "rules-2.0")}</td>
+                <td class="num mono xs">${r.coverage ?? 0}% assessed</td>
+                <td><span class="rp-eval-bar">${mbar(r.overall, "accent")}</span></td>
+                <td class="num mono"><strong>${r.overall ?? "—"} / 100</strong></td>
+                <td>${r.band ? chip(r.band) : chip("Assessed", _bandTone(r.overall))}</td>
+              </tr>
+              ${cats.map((c) => {
+                const cPass = (c.checks || []).filter((k) => k.passed === true).length;
+                const cTot = (c.checks || []).length;
+                return `
+                  <tr>
+                    <td><a href="#/paper/${p.id}/report">${esc(c.name)}</a></td>
+                    <td class="xs muted">Readiness</td>
+                    <td class="num mono xs">${cPass} / ${cTot} checks</td>
+                    <td><span class="rp-eval-bar">${mbar(c.score, _bandTone(c.score))}</span></td>
+                    <td class="num mono xs">${c.score ?? "—"}</td>
+                    <td>${chip(c.score >= 75 ? "Strong" : c.score >= 50 ? "Moderate" : "Needs work", _bandTone(c.score))}</td>
+                  </tr>
+                `;
+              }).join("")}
+            ` : ""}
+            ${topVenue?.suitability ? `
+              <tr>
+                <td><a href="#/paper/${p.id}/venues">Top Venue Match (${esc(topVenue.name)})</a></td>
+                <td class="xs muted">${esc(topVenue.type || "venue")}</td>
+                <td class="num mono xs">${topVenue.suitability.coverage}% assessed</td>
+                <td><span class="rp-eval-bar">${mbar(topVenue.suitability.score, topVenue.type === "conference" ? "rose" : "accent")}</span></td>
+                <td class="num mono xs">${topVenue.suitability.score}</td>
+                <td>${topVenue.availability ? chip(topVenue.availability.status) : chip("Unverified", "unk")}</td>
+              </tr>
+            ` : ""}
+          </tbody>
+        </table>
+      </div>
+      <div class="rp-fig-caption">
+        <strong>TABLE 1</strong> Dimension-wise manuscript readiness and top publication match using actual backend evaluation outputs (${works.length} related works retrieved, ${gaps.length} candidate gaps).
+      </div>
+    </div>
+  `;
+}
+
+function _resultsVenueZoneChartHtml(p, venuesRes) {
+  if (venuesRes.status === "rejected") {
+    return noticeBox(esc(venuesRes.reason?.message || "Venue matching failed."), "high", "Venue suitability unavailable:");
+  }
+  const vs = (venuesRes.value?.venues || []).filter((v) => v.suitability && v.suitability.score !== null && v.suitability.score !== undefined);
+  if (!vs.length) {
+    return emptyBox({
+      title: "No venue suitability scores available",
+      message: "Open Find Venues or add descriptive keywords under Versions & Details to rank journals and conferences.",
+      actionHtml: `<a class="pill sm" href="#/paper/${p.id}/venues">Open Find Venues &rarr;</a>`,
+    });
+  }
+
+  const rows = vs.slice(0, 10);
+  const jCount = rows.filter((v) => v.type !== "conference").length;
+  const cCount = rows.filter((v) => v.type === "conference").length;
+
+  return `
+    <div class="rp-fig-card">
+      <div class="rp-zone-wrap">
+        <div class="rp-zone-chart">
+          <div class="rp-zone-hdr">
+            <span></span>
+            <div class="rp-zone-bands">
+              <span>LOW FIT (0–49)</span>
+              <span>MODERATE (50–74)</span>
+              <span>STRONG FIT (75–100)</span>
+            </div>
+            <span>TYPE</span>
+            <span>STATUS</span>
+          </div>
+          <div class="rp-zone-body">
+            ${rows.map((v) => {
+              const s = v.suitability;
+              const comp = s.components || {};
+              const clamp = (n) => (typeof n === "number" && Number.isFinite(n) ? Math.max(0, Math.min(100, n)) : null);
+              const scope = clamp(comp.scope);
+              const ready = clamp(comp.readiness);
+              const suit = clamp(s.score) ?? 0;
+              const pts = [scope, ready, suit].filter((n) => n !== null);
+              const minP = pts.length ? Math.min(...pts) : 0;
+              const maxP = pts.length ? Math.max(...pts) : 0;
+              const tone = _bandTone(suit);
+              const tip = `${v.name} — scope ${scope ?? "—"}, readiness ${ready ?? "—"}, suitability ${suit} (${s.coverage}% assessed)`;
+              return `
+                <div class="rp-zone-row" data-tip="${esc(tip)}" tabindex="0">
+                  <div class="rp-zone-name" title="${esc(v.name)}">${esc(v.name)}</div>
+                  <div class="rp-zone-track">
+                    ${pts.length > 1 ? `<span class="rp-zone-connector" style="--c-left:${minP}%;--c-width:${Math.max(0, maxP - minP)}%"></span>` : ""}
+                    ${scope !== null ? `<span class="rp-mk sq" style="--x:${scope}%"></span>` : ""}
+                    ${ready !== null ? `<span class="rp-mk tri" style="--x:${ready}%"></span>` : ""}
+                    <span class="rp-mk dot ${tone}" style="--x:${suit}%"></span>
+                  </div>
+                  <div class="rp-zone-col">${chip(v.type === "conference" ? "Conference" : "Journal", v.type === "conference" ? "cau" : "info")}</div>
+                  <div class="rp-zone-col">${v.availability ? chip(v.availability.status) : chip("Unverified", "unk")}</div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+          <div class="rp-zone-axis">
+            <span></span>
+            <div class="rp-zone-ticks"><span>0</span><span>20</span><span>40</span><span>60</span><span>80</span><span>100</span></div>
+            <span></span>
+            <span></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="rp-fig-legend mt-4 mb-0">
+        <span class="rp-fig-legend-item"><span class="rp-mk sq" style="position:static;transform:none"></span> Scope Score</span>
+        <span class="rp-fig-legend-item"><span class="rp-mk tri" style="position:static;transform:none"></span> Readiness Score</span>
+        <span class="rp-fig-legend-item"><span class="rp-mk dot low" style="position:static;transform:none"></span> Suitability Score, Coloured by Band</span>
+      </div>
+
+      <div class="rp-fig-caption">
+        <strong>FIG. 1</strong> Suitability comparison across ${rows.length} ranked publication targets (${jCount} journal${jCount === 1 ? "" : "s"}, ${cCount} conference${cCount === 1 ? "" : "s"}). Hover any row for exact component scores.
+      </div>
+    </div>
+  `;
+}
+
+function _resultsSideBySideChartsHtml(p, simRes) {
+  const r = p.latest?.report;
+  const cats = r?.categories || [];
+
+  const leftPanel = !r ? `
+    <div class="rp-fig-card">
+      ${emptyBox({
+        title: "Readiness breakdown unavailable",
+        message: "Run the Readiness Report to view dimension-wise check outcomes.",
+        actionHtml: `<a class="pill sm" href="#/paper/${p.id}/report">Open Readiness Report &rarr;</a>`,
+      })}
+    </div>
+  ` : `
+    <div class="rp-fig-card">
+      <div class="rp-fig-legend">
+        <span class="rp-fig-legend-item"><i class="rp-swatch green"></i> Checks Passing</span>
+        <span class="rp-fig-legend-item"><i class="rp-swatch orange"></i> Needs Improvement</span>
+      </div>
+      <div class="rp-hbar-list">
+        ${cats.map((c) => {
+          const checks = c.checks || [];
+          const tot = checks.length || 1;
+          const nPass = checks.filter((k) => k.passed === true).length;
+          const nFail = checks.filter((k) => k.passed === false).length;
+          const pPass = Math.round((nPass / tot) * 100);
+          const pFail = Math.round((nFail / tot) * 100);
+          return `
+            <div class="rp-hbar-row" data-tip="${esc(`${c.name} — ${nPass} of ${checks.length} passing (${pPass}%), ${nFail} failing (${pFail}%)`)}" tabindex="0">
+              <div class="rp-hbar-lbl">${esc(c.name)}</div>
+              <div class="rp-hbar-group">
+                <div class="rp-hbar-line">
+                  <div class="rp-hbar-fill green" style="--w:${pPass}%"></div>
+                  <span class="rp-hbar-val">${nPass} of ${checks.length}</span>
+                </div>
+                <div class="rp-hbar-line">
+                  <div class="rp-hbar-fill orange" style="--w:${pFail}%"></div>
+                  <span class="rp-hbar-val">${nFail} of ${checks.length}</span>
+                </div>
+              </div>
+            </div>
+          `;
+        }).join("")}
+      </div>
+      <div class="rp-hbar-axis">
+        <span></span>
+        <div class="rp-zone-ticks"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>
+      </div>
+      <div class="rp-fig-caption">
+        <strong>FIG. 2</strong> Passing versus failing reporting checks across the ${cats.length} readiness dimensions.
+      </div>
+    </div>
+  `;
+
+  let rightInner = "";
+  if (simRes.status === "rejected") {
+    rightInner = noticeBox(esc(simRes.reason?.message || "Similarity computation failed."), "high", "Similarity unavailable:");
+  } else {
+    const sim = simRes.value;
+    const comps = (sim?.comparisons || []).slice(0, 5);
+    if (!comps.length) {
+      rightInner = emptyBox({
+        title: "No literature similarity data",
+        message: "Open Related Papers to retrieve OpenAlex works and compute similarity.",
+        actionHtml: `<a class="pill sm" href="#/paper/${p.id}/literature">Open Related Papers &rarr;</a>`,
+      });
+    } else {
+      rightInner = `
+        <div class="rp-fig-legend">
+          <span class="rp-fig-legend-item"><i class="rp-swatch blue"></i> Overall Similarity</span>
+          <span class="rp-fig-legend-item"><i class="rp-swatch green"></i> Topic Alignment</span>
+          <span class="rp-fig-legend-item"><i class="rp-swatch rose"></i> Methodology</span>
+        </div>
+        <div class="rp-hbar-list">
+          ${comps.map((c) => {
+            const ov = Math.round((c.overall_similarity || 0) * 100);
+            const tp = Math.round(((c.scores?.topic) || 0) * 100);
+            const md = Math.round(((c.scores?.methodology) || 0) * 100);
+            const shortTitle = (c.title || "").length > 34 ? `${c.title.slice(0, 32)}…` : (c.title || "Untitled");
+            return `
+              <div class="rp-hbar-row" data-tip="${esc(`${c.title || "Untitled"} — Overall ${ov}%, Topic ${tp}%, Methodology ${md}%`)}" tabindex="0">
+                <div class="rp-hbar-lbl">${esc(shortTitle)}</div>
+                <div class="rp-hbar-group">
+                  <div class="rp-hbar-line">
+                    <div class="rp-hbar-fill blue" style="--w:${ov}%"></div>
+                    <span class="rp-hbar-val">${ov}%</span>
+                  </div>
+                  <div class="rp-hbar-line">
+                    <div class="rp-hbar-fill green" style="--w:${tp}%"></div>
+                    <span class="rp-hbar-val">${tp}%</span>
+                  </div>
+                  <div class="rp-hbar-line">
+                    <div class="rp-hbar-fill rose" style="--w:${md}%"></div>
+                    <span class="rp-hbar-val">${md}%</span>
+                  </div>
+                </div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+        <div class="rp-hbar-axis">
+          <span></span>
+          <div class="rp-zone-ticks"><span>0%</span><span>25%</span><span>50%</span><span>75%</span><span>100%</span></div>
+        </div>
+        <div class="rp-fig-caption">
+          <strong>FIG. 3</strong> Multi-aspect similarity against the top ${comps.length} retrieved works (${esc(sim.engine || "tfidf")}). Similarity is not proof of duplication.
+        </div>
+      `;
+    }
+  }
+
+  return `
+    <div class="rp-fig-two">
+      ${leftPanel}
+      <div class="rp-fig-card">${rightInner}</div>
+    </div>
+  `;
+}
+
+function _resultsGapsFigureHtml(p, gapsRes) {
+  if (gapsRes.status === "rejected") {
+    return noticeBox(esc(gapsRes.reason?.message || "Failed to load research gaps."), "high", "Research gaps unavailable:");
+  }
+  const g = gapsRes.value;
+  if (!g) return emptyBox({ title: "No research gap data", message: "Open Research Gaps to analyse literature." });
+  if (g.status === "no_relevant_papers" || g.status === "insufficient_evidence") {
+    return noticeBox(esc(g.status_message || "Insufficient relevant literature to derive research gaps."), "cau", "Research Gaps:");
+  }
+  const gaps = g.gaps || [];
+  const overlaps = (g.overlaps || []).slice(0, 4);
+  if (!gaps.length && !overlaps.length) {
+    return emptyBox({
+      title: "No candidate gaps found",
+      message: "No strong underexplored theme was detected across the retrieved papers.",
+      actionHtml: `<a class="pill sm" href="#/paper/${p.id}/gaps">Inspect Research Gaps &rarr;</a>`,
+    });
+  }
+
+  return `
+    <div class="rp-fig-card">
+      <div class="hgrid c2 mb-4">
+        ${gaps.slice(0, 4).map((gap) => `
+          <div class="hcell">
+            <div class="row-between mb-2">
+              <span class="label muted">${esc(gap.category_label || gap.gap_type || "Candidate Gap")}</span>
+              ${chip(`${esc(gap.confidence || "low")} confidence`, _confTone(gap.confidence))}
+            </div>
+            <h4 style="font-size:16px;font-weight:700;margin:0 0 6px">${esc(gap.gap_title)}</h4>
+            <p class="small mb-2">${esc(gap.explanation)}</p>
+            ${(gap.supporting_papers || []).length ? `<p class="xs muted mb-0">Supported by ${gap.supporting_papers.length} paper${gap.supporting_papers.length === 1 ? "" : "s"}.</p>` : ""}
+          </div>
+        `).join("")}
+      </div>
+      ${overlaps.length ? `
+        <div class="rp-hbar-list mt-4">
+          ${overlaps.map((o) => {
+            const pct = Math.round((o.overlap || 0) * 100);
+            const shortTitle = (o.title || "").length > 36 ? `${o.title.slice(0, 34)}…` : (o.title || "Related paper");
+            return `
+              <div class="rp-hbar-row" data-tip="${esc(`${o.title || "Related paper"} — ${pct}% lexical overlap`)}" tabindex="0">
+                <div class="rp-hbar-lbl"><a href="${esc(o.url)}" target="_blank" rel="noopener">${esc(shortTitle)}</a></div>
+                <div class="rp-hbar-group">
+                  <div class="rp-hbar-line">
+                    <div class="rp-hbar-fill blue" style="--w:${pct}%"></div>
+                    <span class="rp-hbar-val">${pct}% lexical overlap</span>
+                  </div>
+                </div>
+              </div>
+            `;
+          }).join("")}
+        </div>
+      ` : ""}
+      <div class="rp-fig-caption">
+        <strong>FIG. 4</strong> Candidate research gaps (${gaps.length}) and closest prior-work lexical overlaps derived from ${g.n_relevant ?? g.n_retrieved ?? 0} domain-relevant papers.
+      </div>
+    </div>
+  `;
+}
+
+function _resultsReviewerFigureHtml(p, revRes) {
+  if (!p.latest?.report) {
+    return emptyBox({
+      title: "Run readiness analysis first",
+      message: "Reviewer concerns are derived from failing checks in the readiness report.",
+      actionHtml: `<a class="pill sm" href="#/paper/${p.id}/report">Open Readiness Report &rarr;</a>`,
+    });
+  }
+  if (revRes.status === "rejected") {
+    return noticeBox(esc(revRes.reason?.message || "Failed to load reviewer questions."), "high", "Reviewer concerns unavailable:");
+  }
+  const qs = revRes.value || [];
+  const fixes = p.latest.report.priority_fixes || [];
+  if (!qs.length && !fixes.length) {
+    return emptyBox({ title: "No reviewer concerns generated", message: "All mapped reporting checks passed." });
+  }
+  const bySec = {};
+  qs.forEach((q) => { (bySec[q.section || "General"] = bySec[q.section || "General"] || []).push(q); });
+  const maxCount = Math.max(1, ...Object.values(bySec).map((l) => l.length));
+
+  return `
+    <div class="rp-fig-card">
+      <div class="two">
+        <div>
+          <p class="label muted mb-4">Reviewer Concerns by Section (${qs.length})</p>
+          <div class="rp-hbar-list">
+            ${Object.entries(bySec).map(([sec, list]) => {
+              const pct = Math.round((list.length / maxCount) * 100);
+              return `
+                <div class="rp-hbar-row" data-tip="${esc(`${sec} — ${list.length} reviewer question${list.length === 1 ? "" : "s"}`)}" tabindex="0">
+                  <div class="rp-hbar-lbl">${esc(sec)}</div>
+                  <div class="rp-hbar-group">
+                    <div class="rp-hbar-line">
+                      <div class="rp-hbar-fill orange" style="--w:${pct}%"></div>
+                      <span class="rp-hbar-val">${list.length} question${list.length === 1 ? "" : "s"}</span>
+                    </div>
+                  </div>
+                </div>
+              `;
+            }).join("")}
+          </div>
+        </div>
+        <div>
+          <p class="label muted mb-4">Priority Improvement Areas (${fixes.length})</p>
+          ${fixes.length ? `
+            <ol style="margin:0;padding-left:18px;display:grid;gap:10px" class="small">
+              ${fixes.slice(0, 5).map((f) => `
+                <li>
+                  <strong>${esc(f.check)}</strong>
+                  ${f.section ? `<span class="tag mono" style="margin-left:6px">${esc(f.section)}</span>` : ""}
+                  <div class="xs muted mt-2">${esc(f.advice)}</div>
+                </li>
+              `).join("")}
+            </ol>
+          ` : `<p class="small muted mb-0">No failing checks detected.</p>`}
+        </div>
+      </div>
+      <div class="rp-fig-caption">
+        <strong>FIG. 5</strong> Distribution of self-review concerns across manuscript sections alongside prioritized revision actions.
+      </div>
+    </div>
+  `;
+}
+
+async function renderResults(p, pane) {
+  pane.innerHTML = loadingBox("Consolidating manuscript results…");
+
+  const [relRes, simRes, gapsRes, venuesRes, revRes] = await Promise.allSettled([
+    api(`/papers/${p.id}/related`),
+    api(`/papers/${p.id}/similarity`),
+    api(`/papers/${p.id}/gaps`),
+    api(`/papers/${p.id}/venues?type=any`),
+    p.latest?.report ? api(`/papers/${p.id}/reviewer`) : Promise.resolve(null),
+  ]);
+
+  const r = p.latest?.report;
+
+  pane.innerHTML = `
+    <div class="rp-res-stage">
+      <div class="rp-res-bg" aria-hidden="true">
+        <div class="rp-bg-circle c1"></div>
+        <div class="rp-bg-circle c2"></div>
+        ${sideRingsMarkup()}
+        <svg class="rp-orbits side left" viewBox="0 0 1000 1000">
+          <circle cx="500" cy="500" r="310"/>
+          <circle cx="500" cy="500" r="400"/>
+          <circle cx="500" cy="500" r="490"/>
+        </svg>
+        <svg class="rp-orbits side bottom" viewBox="0 0 1000 1000">
+          <circle cx="500" cy="500" r="310"/>
+          <circle cx="500" cy="500" r="400"/>
+          <circle cx="500" cy="500" r="490"/>
+        </svg>
+      </div>
+
+      <div class="rp-res-intro">
+        <div>
+          <p class="label muted">07 / Results</p>
+          <h2>Consolidated Results</h2>
+          <p class="small muted mb-0">Evidence-backed summary of readiness evaluation, literature similarity, research gaps, venue suitability, and self-review priorities.</p>
+        </div>
+        <div class="row">
+          ${r ? chip(`Readiness ${r.overall ?? "—"} / 100`, _bandTone(r.overall)) : chip("Not analysed", "unk")}
+        </div>
+      </div>
+
+      <nav class="rp-res-nav" aria-label="Results sections">
+        <button type="button" data-target="res-summary">01 Summary</button>
+        <button type="button" data-target="res-fit">02 Publication Fit</button>
+        <button type="button" data-target="res-breakdown">03 Breakdown</button>
+        <button type="button" data-target="res-gaps">04 Research Gaps</button>
+        <button type="button" data-target="res-review">05 Self-Review</button>
+      </nav>
+
+      <section class="rp-res-sec" id="res-summary">
+        <div class="rp-res-head">
+          <div>
+            <p class="label muted">Evaluation Summary</p>
+            <h3>Dimension &amp; Module Comparison</h3>
+          </div>
+          <a class="pill sm" href="#/paper/${p.id}/report">Open Readiness Report &rarr;</a>
+        </div>
+        ${_resultsComparisonTableHtml(p, relRes, gapsRes, venuesRes)}
+      </section>
+
+      <section class="rp-res-sec" id="res-fit">
+        <div class="rp-res-head">
+          <div>
+            <p class="label muted">Publication Fit</p>
+            <h3>Journal &amp; Conference Suitability (0–100)</h3>
+          </div>
+          <a class="pill sm" href="#/paper/${p.id}/venues">Open Find Venues &rarr;</a>
+        </div>
+        ${_resultsVenueZoneChartHtml(p, venuesRes)}
+      </section>
+
+      <section class="rp-res-sec" id="res-breakdown">
+        <div class="rp-res-head">
+          <div>
+            <p class="label muted">Comparative Breakdown</p>
+            <h3>Readiness Checks &amp; Literature Similarity</h3>
+          </div>
+          <a class="pill sm" href="#/paper/${p.id}/literature">Open Related Papers &rarr;</a>
+        </div>
+        ${_resultsSideBySideChartsHtml(p, simRes)}
+      </section>
+
+      <section class="rp-res-sec" id="res-gaps">
+        <div class="rp-res-head">
+          <div>
+            <p class="label muted">Literature Synthesis</p>
+            <h3>Research Gaps &amp; Prior-Work Overlap</h3>
+          </div>
+          <a class="pill sm" href="#/paper/${p.id}/gaps">Open Research Gaps &rarr;</a>
+        </div>
+        ${_resultsGapsFigureHtml(p, gapsRes)}
+      </section>
+
+      <section class="rp-res-sec" id="res-review">
+        <div class="rp-res-head">
+          <div>
+            <p class="label muted">Self-Review</p>
+            <h3>Reviewer Concerns &amp; Improvement Priorities</h3>
+          </div>
+          <a class="pill sm" href="#/paper/${p.id}/reviewer">Open Reviewer Questions &rarr;</a>
+        </div>
+        ${_resultsReviewerFigureHtml(p, revRes)}
+      </section>
+    </div>
+  `;
+  _wireResultsTooltips(pane);
+  animateView(pane);
+}
+
+function _wireResultsTooltips(pane) {
+  const targets = pane.querySelectorAll("[data-tip]");
+  if (!targets.length) return;
+
+  const tipEl = document.createElement("div");
+  tipEl.className = "rp-chart-tooltip";
+  tipEl.setAttribute("role", "tooltip");
+  document.body.appendChild(tipEl);
+
+  const placeAt = (x, y) => {
+    const pad = 12;
+    const rect = tipEl.getBoundingClientRect();
+    const left = Math.max(pad, Math.min(window.innerWidth - rect.width - pad, x + 14));
+    const top = Math.max(pad, y - rect.height - 10);
+    tipEl.style.left = `${left}px`;
+    tipEl.style.top = `${top}px`;
+  };
+
+  const show = (text, x, y) => {
+    tipEl.textContent = text;
+    tipEl.classList.add("show");
+    placeAt(x, y);
+  };
+  const hide = () => tipEl.classList.remove("show");
+
+  const onEnter = (e) => {
+    const row = e.target.closest("[data-tip]");
+    if (!row) return;
+    show(row.dataset.tip, e.clientX, e.clientY);
+  };
+  const onMove = (e) => {
+    if (!tipEl.classList.contains("show")) return;
+    placeAt(e.clientX, e.clientY);
+  };
+  const onLeave = (e) => {
+    if (e.target.closest("[data-tip]")) hide();
+  };
+  const onFocus = (e) => {
+    const row = e.target.closest("[data-tip]");
+    if (!row) return;
+    const r = row.getBoundingClientRect();
+    show(row.dataset.tip, r.left + r.width * 0.5, r.top);
+  };
+
+  pane.addEventListener("pointerover", onEnter);
+  pane.addEventListener("pointermove", onMove);
+  pane.addEventListener("pointerout", onLeave);
+  pane.addEventListener("focusin", onFocus);
+  pane.addEventListener("focusout", onLeave);
+
+  registerMotionCleanup(() => {
+    pane.removeEventListener("pointerover", onEnter);
+    pane.removeEventListener("pointermove", onMove);
+    pane.removeEventListener("pointerout", onLeave);
+    pane.removeEventListener("focusin", onFocus);
+    pane.removeEventListener("focusout", onLeave);
+    tipEl.remove();
+  });
 }
 
 /* ---------- Top-level Research Gaps Hub (#/gaps) */

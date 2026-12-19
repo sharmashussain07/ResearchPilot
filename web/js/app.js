@@ -2,11 +2,11 @@
 import { api, state, signOut } from "./api.js";
 import { noticeBox } from "./components.js";
 import { bootMotion } from "./motion.js";
-import { renderLanding, renderAuth, renderForgotPassword, renderResetPassword } from "./views-public.js?v=20261219";
-import { renderOverview, renderPapers, renderAnalyse } from "./views-workspace.js?v=20261219";
-import { renderPaperView, renderGapsHub } from "./views-paper.js?v=20261219";
-import { renderVenues, renderCompare, renderAvailability } from "./views-venues.js?v=20261219";
-import { renderTracker, renderProfile } from "./views-account.js?v=20261219";
+import { renderLanding, renderAuth, renderForgotPassword, renderResetPassword } from "./views-public.js?v=20261219b";
+import { renderOverview, renderPapers, renderAnalyse } from "./views-workspace.js?v=20261219b";
+import { renderPaperView, renderGapsHub } from "./views-paper.js?v=20261219b";
+import { renderVenues, renderCompare, renderAvailability } from "./views-venues.js?v=20261219b";
+import { renderTracker, renderProfile } from "./views-account.js?v=20261219b";
 
 const navEl = document.getElementById("mainNav");
 const mainEl = document.getElementById("main");
@@ -87,7 +87,7 @@ async function handleRoute() {
     return;
   }
 
-  window.scrollTo(0, 0);
+  window.scrollTo({ top: 0, behavior: "instant" });
   try {
     if (route === "" || route === "top") return renderLanding(mainEl);
     if (route === "login") return state.token ? (location.hash = "#/overview") : renderAuth(mainEl, "login");

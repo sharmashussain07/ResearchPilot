@@ -157,3 +157,94 @@ console.log('MBAR_OK');
     res = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
     assert res.returncode == 0, f"mbar test failed: {res.stderr}\n{res.stdout}"
     assert "MBAR_OK" in res.stdout
+
+
+def test_results_tab_and_all_paper_tabs():
+    src = (WEB_JS / "views-paper.js").read_text(encoding="utf-8")
+    for tab_key, tab_label in [
+        ("report", "Readiness Report"),
+        ("literature", "Related Papers"),
+        ("gaps", "Research Gaps"),
+        ("venues", "Find Venues"),
+        ("reviewer", "Reviewer Questions"),
+        ("details", "Versions & Details"),
+        ("results", "Results"),
+    ]:
+        assert f'["{tab_key}", "{tab_label}"]' in src
+    assert 'if (tab === "results") return renderResults(p, pane);' in src
+    assert "Promise.allSettled([" in src
+    for marker in [
+        "TABLE 1",
+        "FIG. 1",
+        "FIG. 2",
+        "FIG. 3",
+        "FIG. 4",
+        "FIG. 5",
+        "rp-fig-card",
+        "rp-zone-chart",
+        "rp-fig-two",
+        "rp-res-nav",
+        "rp-res-bg",
+        "rp-bg-circle",
+        "data-tip=",
+    ]:
+        assert marker in src
+
+
+def test_results_motion_cleanup_and_reduced_motion():
+    motion_url = (WEB_JS / "motion.js").as_uri()
+    script = f"""
+import assert from 'node:assert/strict';
+import {{ bootMotion, animateView, registerMotionCleanup }} from '{motion_url}';
+
+const noopEl = (id = '') => ({{
+  id,
+  dataset: {{}},
+  classList: {{
+    _set: new Set(),
+    add(...a) {{ a.forEach(x => this._set.add(x)); }},
+    remove(...a) {{ a.forEach(x => this._set.delete(x)); }},
+    toggle(k, v) {{ v ? this._set.add(k) : this._set.delete(k); }},
+    contains(k) {{ return this._set.has(k); }},
+  }},
+  style: {{ setProperty() {{}} }},
+  matches: () => false,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+  closest: () => null,
+  getBoundingClientRect: () => ({{ top: 0, bottom: 100, height: 100 }}),
+  offsetTop: 0, offsetHeight: 40, offsetWidth: 100,
+  children: [],
+  innerHTML: '',
+}});
+
+const mainScope = noopEl('main');
+const chartRow = noopEl();
+mainScope.querySelectorAll = (sel) =>
+  sel.includes('.rp-fig-card') ? [chartRow] : [];
+
+globalThis.window = {{
+  scrollY: 0, innerHeight: 800,
+  matchMedia: () => ({{ matches: true }}),
+  addEventListener() {{}},
+}};
+globalThis.document = {{
+  documentElement: noopEl(),
+  body: noopEl(),
+  getElementById: () => null,
+  querySelector: () => null,
+  querySelectorAll: () => [],
+}};
+globalThis.requestAnimationFrame = (fn) => fn(0);
+
+bootMotion();
+let cleaned = false;
+registerMotionCleanup(() => {{ cleaned = true; }});
+animateView(mainScope);
+assert.equal(cleaned, true);
+assert.ok(chartRow.classList.contains('in'));
+console.log('RESULTS_MOTION_OK');
+"""
+    res = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+    assert res.returncode == 0, f"Results motion test failed: {res.stderr}\n{res.stdout}"
+    assert "RESULTS_MOTION_OK" in res.stdout

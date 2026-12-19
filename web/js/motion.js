@@ -42,6 +42,8 @@ class MotionController {
     this.root = typeof document !== "undefined" ? document.documentElement : null;
     this.progressEl = null;
     this.observer = null;
+    this.sectionObserver = null;
+    this.cleanupCallbacks = [];
     this.rafPending = false;
     this.listenersAttached = false;
     this.reducedQuery =
@@ -91,11 +93,34 @@ class MotionController {
 
   prepareHeadings(scope) {
     if (!scope) return;
-    scope.querySelectorAll(".display, .sec-head h2, .rp-footer-mark").forEach((heading) => {
-      if (heading.dataset.splitDone === "1") return;
-      heading.dataset.splitDone = "1";
-      heading.innerHTML = splitLinesHtml(heading.innerHTML);
-      heading.classList.add("lines");
+    scope
+      .querySelectorAll(
+        ".display, .sec-head h2, .rp-res-intro h2, .rp-res-head h3, .row-between h2, .auth-wrap h1, .rp-footer-mark"
+      )
+      .forEach((heading) => {
+        if (heading.dataset.splitDone === "1") return;
+        heading.dataset.splitDone = "1";
+        heading.innerHTML = splitLinesHtml(heading.innerHTML);
+        heading.classList.add("lines");
+      });
+  }
+
+  injectEditorialBackgrounds(scope) {
+    if (!scope || typeof document === "undefined" || typeof document.createElement !== "function") return;
+    scope.querySelectorAll(".section").forEach((sec, idx) => {
+      if (sec.querySelector(".rp-orbits.side, .rp-res-bg, .rp-sec-bg")) return;
+      const bg = document.createElement("div");
+      bg.className = "rp-sec-bg";
+      bg.setAttribute("aria-hidden", "true");
+      bg.innerHTML = `
+        <div class="rp-bg-circle ${idx % 2 === 0 ? "c1" : "c2"}"></div>
+        <svg class="rp-orbits side ${idx % 2 === 0 ? "" : "left"}" viewBox="0 0 1000 1000">
+          <circle cx="500" cy="500" r="310"/>
+          <circle cx="500" cy="500" r="400"/>
+          <circle cx="500" cy="500" r="490"/>
+        </svg>
+      `;
+      sec.prepend(bg);
     });
   }
 
@@ -125,14 +150,42 @@ class MotionController {
     const docH = this.root.scrollHeight;
     const metrics = computeScrollMetrics(y, vh, docH);
 
+    const motionEnabled = this.allowsMotion();
+    const sphereWrap = document.querySelector(".rp-orb-wrap");
+    const heroRings = document.querySelector(".hero .rp-orbits");
+    const sideRings = motionEnabled ? [...document.querySelectorAll(".rp-orbits.side")] : [];
+    const bgCircles = motionEnabled ? [...document.querySelectorAll(".rp-bg-circle")] : [];
+    const pipe = document.querySelector(".pipe");
+    const pipeRows = pipe ? [...pipe.querySelectorAll(".pipe-row")] : [];
+
+    // Batch all DOM reads before writes to avoid layout thrashing
+    const sideRingReads = sideRings.map((rings) => ({
+      rings,
+      rect: rings.parentElement ? rings.parentElement.getBoundingClientRect() : null,
+    }));
+    const bgCircleReads = bgCircles.map((circle, idx) => ({
+      circle,
+      idx,
+      rect: circle.parentElement ? circle.parentElement.getBoundingClientRect() : null,
+    }));
+    const pipeRect = pipe ? pipe.getBoundingClientRect() : null;
+    const pipeRowReads = pipeRows.map((row) => ({ row, rect: row.getBoundingClientRect() }));
+
+    const fallbackTargets =
+      !this.observer || metrics.atBottom
+        ? [
+            ...document.querySelectorAll(
+              ".rv:not(.in), .lines:not(.in), .tr-rv:not(.in), .mbar.anim:not(.in), .rp-chart-anim:not(.in)"
+            ),
+          ].map((el) => ({ el, rect: el.getBoundingClientRect() }))
+        : [];
+
+    // Batch all DOM writes
     document.body.classList.toggle("scrolled", metrics.scrolled);
     if (this.progressEl) {
       this.progressEl.style.transform = `scaleX(${metrics.progress})`;
     }
 
-    const motionEnabled = this.allowsMotion();
-    const sphereWrap = document.querySelector(".rp-orb-wrap");
-    const heroRings = document.querySelector(".hero .rp-orbits");
     if (sphereWrap && motionEnabled && y < vh * 1.5) {
       sphereWrap.style.setProperty("--py", `${metrics.sphereOffsetY}px`);
       if (heroRings) {
@@ -140,34 +193,33 @@ class MotionController {
       }
     }
 
-    if (motionEnabled) {
-      document.querySelectorAll(".rp-orbits.side").forEach((rings) => {
-        const container = rings.parentElement;
-        if (!container) return;
-        const rect = container.getBoundingClientRect();
-        if (rect.bottom > 0 && rect.top < vh) {
-          const driftY = (rect.top * -0.14).toFixed(1);
-          const tiltDeg = (rect.top * 0.015).toFixed(2);
-          rings.style.transform = `translateY(${driftY}px) rotate(${tiltDeg}deg)`;
-        }
-      });
-    }
+    sideRingReads.forEach(({ rings, rect }) => {
+      if (rect && rect.bottom > 0 && rect.top < vh) {
+        const driftY = (rect.top * -0.14).toFixed(1);
+        const tiltDeg = (rect.top * 0.015).toFixed(2);
+        rings.style.transform = `translate3d(0, ${driftY}px, 0) rotate(${tiltDeg}deg)`;
+      }
+    });
 
-    const pipe = document.querySelector(".pipe");
-    if (pipe) {
-      const pipeRect = pipe.getBoundingClientRect();
+    bgCircleReads.forEach(({ circle, idx, rect }) => {
+      if (rect && rect.bottom > 0 && rect.top < vh) {
+        const factor = idx % 2 === 0 ? -0.08 : 0.06;
+        const driftY = (rect.top * factor).toFixed(1);
+        circle.style.transform = `translate3d(0, ${driftY}px, 0)`;
+      }
+    });
+
+    if (pipe && pipeRect) {
       const fillRatio = Math.max(0, Math.min(1, (vh * 0.65 - pipeRect.top) / Math.max(1, pipeRect.height)));
       const pipeLine = pipe.querySelector(".pipe-line");
       if (pipeLine) pipeLine.style.setProperty("--p", fillRatio.toFixed(3));
-      pipe.querySelectorAll(".pipe-row").forEach((row) => {
-        const rowRect = row.getBoundingClientRect();
-        row.classList.toggle("lit", !motionEnabled || rowRect.top + 48 < vh * 0.68);
+      pipeRowReads.forEach(({ row, rect }) => {
+        row.classList.toggle("lit", !motionEnabled || rect.top + 48 < vh * 0.68);
       });
     }
 
     const thresholdY = metrics.atBottom ? vh : vh * 0.92;
-    document.querySelectorAll(".rv:not(.in), .lines:not(.in), .tr-rv:not(.in), .mbar.anim:not(.in)").forEach((el) => {
-      const rect = el.getBoundingClientRect();
+    fallbackTargets.forEach(({ el, rect }) => {
       if (rect.bottom > 0 && rect.top < thresholdY) {
         this.revealElement(el);
       }
@@ -215,7 +267,7 @@ class MotionController {
             this.observer.unobserve(entry.target);
           });
         },
-        { rootMargin: "0px 0px -6% 0px", threshold: 0.06 }
+        { rootMargin: "0px 0px -4% 0px", threshold: 0.04 }
       );
     }
 
@@ -223,8 +275,85 @@ class MotionController {
     this.syncScroll();
   }
 
+  registerCleanup(fn) {
+    if (typeof fn === "function") this.cleanupCallbacks.push(fn);
+  }
+
+  cleanupScope() {
+    if (this.sectionObserver) {
+      this.sectionObserver.disconnect();
+      this.sectionObserver = null;
+    }
+    while (this.cleanupCallbacks.length) {
+      const fn = this.cleanupCallbacks.pop();
+      try {
+        fn();
+      } catch {
+        /* ignore cleanup errors */
+      }
+    }
+  }
+
+  setupSectionNav(scope) {
+    if (!scope || typeof document === "undefined") return;
+    const nav = scope.querySelector(".rp-res-nav");
+    if (!nav) return;
+
+    const links = [...nav.querySelectorAll("button[data-target], a[data-target]")];
+    const sections = links
+      .map((link) => ({ link, el: document.getElementById(link.dataset.target) }))
+      .filter((item) => item.el);
+
+    if (!sections.length) return;
+
+    const setActive = (activeId) => {
+      links.forEach((link) => {
+        const isMatch = link.dataset.target === activeId;
+        link.classList.toggle("active", isMatch);
+        if (isMatch) link.setAttribute("aria-current", "true");
+        else link.removeAttribute("aria-current");
+      });
+    };
+
+    setActive(sections[0].el.id);
+
+    const onNavClick = (e) => {
+      const link = e.target.closest("[data-target]");
+      if (!link) return;
+      e.preventDefault();
+      const target = document.getElementById(link.dataset.target);
+      if (!target) return;
+      setActive(target.id);
+      target.scrollIntoView({
+        behavior: this.allowsMotion() ? "smooth" : "auto",
+        block: "start",
+      });
+    };
+    nav.addEventListener("click", onNavClick);
+    this.registerCleanup(() => nav.removeEventListener("click", onNavClick));
+
+    if ("IntersectionObserver" in window) {
+      this.sectionObserver = new IntersectionObserver(
+        (entries) => {
+          const visible = entries
+            .filter((entry) => entry.isIntersecting)
+            .sort((a, b) => a.boundingClientRect.top - b.boundingClientRect.top);
+          if (visible.length) {
+            setActive(visible[0].target.id);
+          }
+        },
+        { rootMargin: "-20% 0px -65% 0px", threshold: 0.01 }
+      );
+      sections.forEach(({ el }) => this.sectionObserver.observe(el));
+    }
+  }
+
   observeScope(scope) {
     if (!scope) return;
+    if (scope.id === "main") {
+      this.cleanupScope();
+      this.injectEditorialBackgrounds(scope);
+    }
     scope.querySelectorAll(".mbar[data-pct]").forEach((bar) => {
       bar.style.setProperty("--w", `${bar.dataset.pct}%`);
     });
@@ -248,6 +377,10 @@ class MotionController {
     if (!motionEnabled) {
       scope.querySelectorAll(".pipe-row").forEach((r) => r.classList.add("lit"));
       scope.querySelectorAll(".mbar.anim").forEach((b) => b.classList.add("in"));
+      scope
+        .querySelectorAll(".rp-fig-card, .rp-zone-row, .rp-hbar-row, .rp-chart-anim")
+        .forEach((el) => el.classList.add("in"));
+      this.setupSectionNav(scope);
       this.syncScroll();
       return;
     }
@@ -261,6 +394,22 @@ class MotionController {
       ".hero-card",
       ".sec-head .label",
       ".sec-head > p",
+      ".row-between .label",
+      ".row-between .pill",
+      ".tabs",
+      ".toolbar",
+      ".tablewrap",
+      ".auth-wrap",
+      ".note",
+      ".rp-res-intro .label",
+      ".rp-res-intro p",
+      ".rp-res-intro .row",
+      ".rp-res-nav",
+      ".rp-res-head .label",
+      ".rp-res-head .pill",
+      ".rp-fig-card",
+      ".rp-fig-legend",
+      ".rp-fig-caption",
       ".panel",
       ".rp-dropzone",
       ".adv",
@@ -269,6 +418,10 @@ class MotionController {
     ];
     scope.querySelectorAll(blockSelectors.join(",")).forEach((el) => {
       if (!el.closest(".modal-dialog")) el.classList.add("rv");
+    });
+
+    scope.querySelectorAll(".two > .panel, .stack > .panel").forEach((panel, idx) => {
+      panel.style.setProperty("--i", String(Math.min(idx % 4, 3)));
     });
 
     scope.querySelectorAll(".stats .stat").forEach((cell, idx) => {
@@ -283,25 +436,55 @@ class MotionController {
       cell.style.setProperty("--i", String(Math.min(idx % 6, 5)));
     });
 
-    scope.querySelectorAll(".rp-data-table tbody tr").forEach((row, idx) => {
+    scope.querySelectorAll(".rp-data-table tbody tr, .rp-evidence-table tbody tr").forEach((row, idx) => {
       row.classList.add("tr-rv");
       row.style.setProperty("--i", String(Math.min(idx, 12)));
     });
 
-    const targets = [...scope.querySelectorAll(".rv, .lines, .tr-rv, .mbar.anim, [data-count], .stat .sv")];
-    if (this.observer) {
-      targets.forEach((el) => {
-        if (!el.classList.contains("in")) this.observer.observe(el);
-      });
-      const footMark = document.querySelector(".rp-footer-mark");
-      if (footMark && !footMark.classList.contains("in")) {
-        this.observer.observe(footMark);
-      }
-    } else {
-      targets.forEach((el) => this.revealElement(el));
-    }
+    scope.querySelectorAll(".rp-zone-row, .rp-hbar-row").forEach((row, idx) => {
+      row.classList.add("rp-chart-anim");
+      row.style.setProperty("--i", String(Math.min(idx % 10, 9)));
+    });
 
-    requestAnimationFrame(() => this.syncScroll());
+    scope.querySelectorAll("details.more").forEach((det) => {
+      const onToggle = () => {
+        if (!det.open) return;
+        det.querySelectorAll(".mbar.anim, .tr-rv").forEach((el) => this.revealElement(el));
+      };
+      det.addEventListener("toggle", onToggle);
+      this.registerCleanup(() => det.removeEventListener("toggle", onToggle));
+    });
+
+    const targets = [
+      ...scope.querySelectorAll(".rv, .lines, .tr-rv, .mbar.anim, .rp-chart-anim, [data-count], .stat .sv"),
+    ];
+
+    // Commit the initial pre-reveal styles (opacity:0, scaleX(0), etc.) before
+    // attaching observers or revealing above-the-fold elements so CSS transitions play.
+    void scope.offsetHeight;
+
+    this.setupSectionNav(scope);
+
+    const startObserving = () => {
+      if (this.observer) {
+        targets.forEach((el) => {
+          if (!el.classList.contains("in")) this.observer.observe(el);
+        });
+        const footMark = document.querySelector(".rp-footer-mark");
+        if (footMark && !footMark.classList.contains("in")) {
+          this.observer.observe(footMark);
+        }
+      } else {
+        targets.forEach((el) => this.revealElement(el));
+      }
+      this.syncScroll();
+    };
+
+    if (typeof requestAnimationFrame === "function") {
+      requestAnimationFrame(() => requestAnimationFrame(startObserving));
+    } else {
+      startObserving();
+    }
   }
 }
 
@@ -313,4 +496,8 @@ export function bootMotion() {
 
 export function animateView(scope = typeof document !== "undefined" ? document.getElementById("main") : null) {
   controller.observeScope(scope);
+}
+
+export function registerMotionCleanup(fn) {
+  controller.registerCleanup(fn);
 }
