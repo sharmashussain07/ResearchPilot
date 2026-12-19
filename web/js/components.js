@@ -45,12 +45,12 @@ export function chip(label, toneOverride = "") {
 }
 
 export function mbar(value, toneOverride = "", animate = true) {
-  if (value === null || value === undefined) {
+  if (value === null || value === undefined || !Number.isFinite(Number(value))) {
     return `<span class="mbar unk" aria-label="Not assessed"><i></i></span>`;
   }
   const pct = Math.max(0, Math.min(100, Number(value)));
   const tone = toneOverride || (pct >= 75 ? "low" : pct >= 50 ? "cau" : "high");
-  return `<span class="mbar ${tone} ${animate ? "anim" : ""}" style="--w:${pct}%" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i></i></span>`;
+  return `<span class="mbar ${tone} ${animate ? "anim" : ""}" data-pct="${pct}" style="--w:${pct}%" role="progressbar" aria-valuenow="${pct}" aria-valuemin="0" aria-valuemax="100"><i></i></span>`;
 }
 
 export function sphereMarkup() {

@@ -88,3 +88,72 @@ console.log('MOTION_OK');
     res = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
     assert res.returncode == 0, f"Motion test failed: {res.stderr}\n{res.stdout}"
     assert "MOTION_OK" in res.stdout
+
+
+def test_mbar_and_csp_allow_venue_progress_bars():
+    from fastapi.testclient import TestClient
+    from app.main import app
+
+    client = TestClient(app)
+    resp = client.get("/")
+    assert resp.status_code == 200
+    csp = resp.headers.get("content-security-policy", "")
+    assert "style-src 'self' 'unsafe-inline'" in csp
+
+    comp_url = (WEB_JS / "components.js").as_uri()
+    motion_url = (WEB_JS / "motion.js").as_uri()
+    script = f"""
+import assert from 'node:assert/strict';
+globalThis.localStorage = {{ getItem: () => null, setItem(){{}}, removeItem(){{}} }};
+const {{ mbar }} = await import('{comp_url}');
+const {{ bootMotion, animateView }} = await import('{motion_url}');
+
+const journalBar = mbar(75, 'accent');
+assert.ok(journalBar.includes('class="mbar accent anim"'));
+assert.ok(journalBar.includes('data-pct="75"'));
+assert.ok(journalBar.includes('style="--w:75%"'));
+assert.ok(journalBar.includes('role="progressbar"'));
+assert.ok(journalBar.includes('aria-valuenow="75"'));
+assert.ok(journalBar.includes('aria-valuemin="0"'));
+assert.ok(journalBar.includes('aria-valuemax="100"'));
+
+const confBar = mbar(62, 'rose');
+assert.ok(confBar.includes('class="mbar rose anim"'));
+assert.ok(confBar.includes('style="--w:62%"'));
+
+const staticBar = mbar(40, 'accent', false);
+assert.ok(!staticBar.includes('anim'));
+
+const unkBar = mbar(null);
+assert.ok(unkBar.includes('class="mbar unk"'));
+
+const setProps = {{}};
+const barEl = {{
+  dataset: {{ pct: '75' }},
+  classList: {{ _s: new Set(['mbar', 'accent', 'anim']), add(c){{this._s.add(c);}}, remove(c){{this._s.delete(c);}}, contains(c){{return this._s.has(c);}} }},
+  style: {{ setProperty(k, v) {{ setProps[k] = v; }} }},
+  matches: () => false,
+  querySelectorAll: () => [],
+  getBoundingClientRect: () => ({{ top: 10, bottom: 14, height: 4 }}),
+}};
+const noop = () => ({{
+  dataset: {{}},
+  classList: {{ _s: new Set(), add(){{}}, remove(){{}}, toggle(){{}}, contains: () => false }},
+  style: {{ setProperty(){{}} }},
+  querySelector: () => null,
+  querySelectorAll: (sel) => sel === '.mbar[data-pct]' ? [barEl] : sel === '.mbar.anim' ? [barEl] : [],
+  closest: () => null,
+  matches: () => false,
+}});
+globalThis.window = {{ scrollY: 0, innerHeight: 800, matchMedia: () => ({{ matches: true }}), addEventListener(){{}} }};
+globalThis.document = {{ documentElement: noop(), body: noop(), getElementById: () => null, querySelector: () => null, querySelectorAll: () => [] }};
+globalThis.requestAnimationFrame = (fn) => fn(0);
+bootMotion();
+animateView(noop());
+assert.equal(setProps['--w'], '75%');
+assert.ok(barEl.classList.contains('in'));
+console.log('MBAR_OK');
+"""
+    res = subprocess.run(["node", "--input-type=module", "-e", script], capture_output=True, text=True)
+    assert res.returncode == 0, f"mbar test failed: {res.stderr}\n{res.stdout}"
+    assert "MBAR_OK" in res.stdout

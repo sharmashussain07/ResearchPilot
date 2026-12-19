@@ -225,6 +225,9 @@ class MotionController {
 
   observeScope(scope) {
     if (!scope) return;
+    scope.querySelectorAll(".mbar[data-pct]").forEach((bar) => {
+      bar.style.setProperty("--w", `${bar.dataset.pct}%`);
+    });
     const motionEnabled = this.allowsMotion();
 
     if (motionEnabled && scope.id === "main") {
