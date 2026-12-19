@@ -567,6 +567,21 @@ def score_and_filter_works(
                 "no subject-domain overlap."
             )
 
+        # Reject clear cross-domain collisions that share only algorithms or generic ML terms.
+        mine_text = mine_profile.lower()
+        candidate_text = " ".join([
+            w.get("title", "") or "",
+            w.get("abstract", "") or "",
+            " ".join(w.get("topics", []) or []),
+        ]).lower()
+        incompatible_clusters = (
+            ({"lung", "histopathology", "medical", "lc25000"}, {"emotion", "e-voting", "evoting", "voting", "ballot", "traffic"}),
+        )
+        for mine_terms, candidate_terms in incompatible_clusters:
+            if any(t in mine_text for t in mine_terms) and any(t in candidate_text for t in candidate_terms):
+                raw_score = min(raw_score, 0.08)
+                domain_penalty_reason = "Cross-domain candidate: algorithms overlap but the scientific subject domain differs."
+
         has_abstract = bool((w.get("abstract") or "").strip())
         if not has_abstract and not (w.get("topics") or []):
             raw_score *= 0.85

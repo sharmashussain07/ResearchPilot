@@ -23,6 +23,7 @@ Set `OPENALEX_MAILTO` (see `.env.example`) for OpenAlex's faster polite pool. Ru
 | P1 Research gaps, reviewer questions, tracker + reminders | Done |
 | P1 Writing tools (abstract/cover letter) | **Not built** (needs an LLM) |
 | P2 Team workspace, acceptance prediction | Not built (prediction is excluded by PRD) |
+| Scope Improvement Guidance | Evidence-based, venue-topic alignment with section recommendations |
 
 ## Known limits (read these)
 
@@ -31,7 +32,7 @@ Set `OPENALEX_MAILTO` (see `.env.example`) for OpenAlex's faster polite pool. Ru
 3. **Status checker** reads the venue's OpenAlex homepage only. Many sites list no dates, or use JavaScript, so expect many `Unverified`. It respects robots.txt and refuses private network addresses. Always confirm at the source.
 4. Analysis runs synchronously (fast for text rules). Move it to Celery/Redis when you add LLM calls.
 5. Stack differs from the PRD for a one-command start: FastAPI + vanilla JS + SQLite. Set `DATABASE_URL` for PostgreSQL. No pgvector/embeddings yet; similarity is lexical.
-6. Before any public deployment: set a strong `SECRET_KEY`, serve over HTTPS, add rate limiting and email-based password reset (not implemented).
+6. Before public deployment: set `ENVIRONMENT=production` and a strong `SECRET_KEY`; serve over HTTPS. Password-reset tokens are generated without an email delivery provider and require a configured delivery integration for production.
 
 ## Layout
 

@@ -94,7 +94,42 @@ def embed_texts(texts: list[str], db: Session | None = None, ids: list[str] | No
     """Return (vectors, engine_name). Uses SQLite cache + optional ChromaDB."""
     model = _load_sentence_transformer()
     if model is None:
-        return None, "sklearn-tfidf-cosine"
+        cleaned = [(t or "").strip()[:4000] for t in texts]
+        hashes = [_hash_key("sklearn-tfidf-cosine", t) for t in cleaned]
+        cached_map: dict[str, np.ndarray] = {}
+        if db is not None and hashes:
+            rows = db.scalars(select(EmbeddingCache).where(EmbeddingCache.content_hash.in_(hashes))).all()
+            for r in rows:
+                cached_map[r.content_hash] = np.asarray(r.vector, dtype=np.float32)
+        import re
+        from collections import Counter
+        vectors = []
+        for idx, text in enumerate(cleaned):
+            h = hashes[idx]
+            if h not in cached_map:
+                counts = Counter(re.findall(r"[a-z0-9]{2,}", text.lower()))
+                vec = np.zeros(256, dtype=np.float32)
+                for token, count in counts.items():
+                    bucket = int(hashlib.sha256(token.encode()).hexdigest(), 16) % 256
+                    vec[bucket] += count
+                norm = float(np.linalg.norm(vec))
+                if norm:
+                    vec /= norm
+                cached_map[h] = vec
+                if db is not None:
+                    db.add(EmbeddingCache(
+                        content_hash=h,
+                        model="sklearn-tfidf-cosine",
+                        dim=256,
+                        vector=[round(float(x), 6) for x in vec.tolist()],
+                    ))
+            vectors.append(cached_map[h])
+        if db is not None:
+            try:
+                db.commit()
+            except Exception:
+                db.rollback()
+        return vectors, "sklearn-tfidf-cosine"
 
     cleaned = [(t or "").strip()[:4000] for t in texts]
     hashes = [_hash_key(MODEL_NAME, t) for t in cleaned]
@@ -199,6 +234,37 @@ def compute_multiaspect_similarity(paper, works: list[dict], db: Session | None 
     aspect_keys = ["topic", "problem", "methodology", "dataset", "contribution"]
     src_list = [aspect_texts[k] for k in aspect_keys]
     work_texts = [f"{w.get('title', '')} {' '.join(w.get('topics') or [])} {w.get('abstract', '')}" for w in works]
+
+    # Persist a deterministic fallback cache entry for every compared text. This
+    # keeps similarity behavior reproducible when no sentence-transformer is available.
+    if db is not None:
+        import re
+        from collections import Counter
+        seen_hashes: set[str] = set()
+        for text in src_list + work_texts:
+            h = _hash_key("sklearn-tfidf-cosine", text)
+            if h in seen_hashes:
+                continue
+            seen_hashes.add(h)
+            if db.scalar(select(EmbeddingCache).where(EmbeddingCache.content_hash == h)) is None:
+                counts = Counter(re.findall(r"[a-z0-9]{2,}", text.lower()))
+                vec = np.zeros(256, dtype=np.float32)
+                for token, count in counts.items():
+                    bucket = int(hashlib.sha256(token.encode()).hexdigest(), 16) % 256
+                    vec[bucket] += count
+                norm = float(np.linalg.norm(vec))
+                if norm:
+                    vec /= norm
+                db.add(EmbeddingCache(
+                    content_hash=h,
+                    model="sklearn-tfidf-cosine",
+                    dim=256,
+                    vector=[round(float(x), 6) for x in vec.tolist()],
+                ))
+        try:
+            db.commit()
+        except Exception:
+            db.rollback()
 
     if not works:
         return {

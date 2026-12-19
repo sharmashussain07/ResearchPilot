@@ -20,9 +20,16 @@ CONT_KW = re.compile(r"rolling (?:basis|submission|admission)|continuous(?:ly)? 
 
 def _safe_host(host):
     try:
-        for fam, _, _, _, sa in socket.getaddrinfo(host, None):
-            ip = ipaddress.ip_address(sa[0])
-            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+        try:
+            literal = ipaddress.ip_address(host)
+            addresses = [literal]
+        except ValueError:
+            addresses = [ipaddress.ip_address(sa[0]) for fam, _, _, _, sa in socket.getaddrinfo(host, None)]
+        if not addresses:
+            return False
+        for ip in addresses:
+            if (ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved
+                    or ip.is_multicast or ip.is_unspecified):
                 return False
         return True
     except Exception:
@@ -34,12 +41,22 @@ def _fetch(url, hops=3):
         p = urlparse(url)
         if p.scheme not in ("http", "https") or not p.hostname or not _safe_host(p.hostname):
             raise ValueError("URL is not a public http(s) address.")
-        r = httpx.get(url, timeout=10, follow_redirects=False, headers={"User-Agent": UA})
-        if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
-            url = urljoin(url, r.headers["location"])
-            continue
-        r.raise_for_status()
-        return url, r.text[:1_500_000]
+        with httpx.stream("GET", url, timeout=10, follow_redirects=False, headers={"User-Agent": UA}) as r:
+            if r.status_code in (301, 302, 303, 307, 308) and r.headers.get("location"):
+                url = urljoin(url, r.headers["location"])
+                continue
+            r.raise_for_status()
+            content_length = r.headers.get("content-length")
+            if content_length and int(content_length) > 1_500_000:
+                raise ValueError("Response is larger than 1.5 MB.")
+            chunks = []
+            total = 0
+            for chunk in r.iter_bytes():
+                total += len(chunk)
+                if total > 1_500_000:
+                    raise ValueError("Response is larger than 1.5 MB.")
+                chunks.append(chunk)
+            return url, b"".join(chunks).decode(r.encoding or "utf-8", errors="replace")
     raise ValueError("Too many redirects.")
 
 

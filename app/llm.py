@@ -10,6 +10,7 @@ backoff retries, strips code fences when parsing JSON, and never logs or returns
 """
 import json
 import re
+import random
 import time
 import httpx
 from . import config
@@ -158,5 +159,11 @@ def complete_json(system_prompt: str, user_prompt: str) -> tuple[dict, str, str]
         except Exception as e:
             last_err = e
             if attempt < attempts - 1:
-                time.sleep(1.5 * (attempt + 1))
+                retryable = isinstance(e, (httpx.TimeoutException, httpx.NetworkError)) or (
+                    isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (429, 500, 502, 503, 504)
+                )
+                if not retryable:
+                    break
+                delay = (1.5 * (attempt + 1)) + random.uniform(0, 0.75)
+                time.sleep(delay)
     raise LLMError(f"LLM evaluation failed after {attempts} attempt(s): {last_err.__class__.__name__}: {str(last_err)[:180]}")
