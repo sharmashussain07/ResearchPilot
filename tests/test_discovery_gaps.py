@@ -1,10 +1,13 @@
 import io
 import os
 import tempfile
+import subprocess
+import sys
 from pathlib import Path
 
 _tmp = tempfile.mkdtemp()
 os.environ["DATABASE_URL"] = f"sqlite:///{_tmp}/disc.db"
+subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], check=True)
 
 from docx import Document
 from fastapi.testclient import TestClient

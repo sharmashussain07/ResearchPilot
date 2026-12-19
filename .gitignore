@@ -19,6 +19,7 @@ build/
 .ruff_cache/
 .coverage
 htmlcov/
+coverage.xml
 
 # Local databases, vector stores & uploaded user manuscripts
 *.db

@@ -3,13 +3,31 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.middleware.base import BaseHTTPMiddleware
-from .db import Base, engine
+from sqlalchemy import inspect, text
+from .db import engine
 from . import routes_core, routes_research
-
-Base.metadata.create_all(engine)
 app = FastAPI(title="ResearchPilot", version="1.0")
 app.include_router(routes_core.router)
 app.include_router(routes_research.router)
+
+
+@app.on_event("startup")
+def verify_database_migration():
+    with engine.connect() as connection:
+        tables = set(inspect(connection).get_table_names())
+        if "alembic_version" not in tables:
+            raise RuntimeError(
+                "The database is unmigrated. Run `python -m alembic upgrade head` "
+                "before starting ResearchPilot."
+            )
+        version = connection.execute(text(
+            "select version_num from alembic_version"
+        )).scalar()
+        if version != "20261219_03":
+            raise RuntimeError(
+                "The database is unmigrated. Run `python -m alembic upgrade head` "
+                "before starting ResearchPilot."
+            )
 
 
 class SecurityHeadersMiddleware(BaseHTTPMiddleware):

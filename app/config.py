@@ -52,6 +52,25 @@ MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "15"))
 ALLOWED_EXT = {".pdf", ".docx"}
 TOKEN_HOURS = 24 * 7
 
+# Trusted reverse proxies: comma-separated IP addresses or CIDR ranges.
+TRUSTED_PROXIES = [x.strip() for x in os.getenv("TRUSTED_PROXIES", "").split(",") if x.strip()]
+
+# Password reset delivery
+SMTP_HOST = os.getenv("SMTP_HOST", "").strip()
+SMTP_PORT = int(os.getenv("SMTP_PORT", "587"))
+SMTP_USERNAME = os.getenv("SMTP_USERNAME", "").strip()
+SMTP_PASSWORD = os.getenv("SMTP_PASSWORD", "")
+SMTP_FROM = os.getenv("SMTP_FROM", "").strip()
+SMTP_USE_TLS = os.getenv("SMTP_USE_TLS", "true").strip().lower() in ("1", "true", "yes", "on")
+PASSWORD_RESET_MINUTES = int(os.getenv("PASSWORD_RESET_MINUTES", "30"))
+PASSWORD_RESET_URL = os.getenv("PASSWORD_RESET_URL", "").strip()
+
+# Database-backed authentication throttling
+AUTH_LIMIT_WINDOW_SECONDS = int(os.getenv("AUTH_LIMIT_WINDOW_SECONDS", "900"))
+AUTH_IP_LIMIT = int(os.getenv("AUTH_IP_LIMIT", "20"))
+AUTH_ACCOUNT_LIMIT = int(os.getenv("AUTH_ACCOUNT_LIMIT", "10"))
+PASSWORD_RESET_LIMIT = int(os.getenv("PASSWORD_RESET_LIMIT", "5"))
+
 # LLM provider configuration (keys are strictly server-side; never exposed to clients)
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "auto").strip().lower()  # auto|gemini|openai|anthropic|rules
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY", "")

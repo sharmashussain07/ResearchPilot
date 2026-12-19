@@ -1,8 +1,11 @@
 import os, tempfile, io
+import subprocess
+import sys
 from pathlib import Path
 from datetime import date
 _tmp = tempfile.mkdtemp()
 os.environ["DATABASE_URL"] = f"sqlite:///{_tmp}/t.db"
+subprocess.run([sys.executable, "-m", "alembic", "upgrade", "head"], check=True)
 from fastapi.testclient import TestClient
 from docx import Document
 from app import config, routes_core

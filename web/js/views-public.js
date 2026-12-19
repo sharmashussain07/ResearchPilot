@@ -199,7 +199,9 @@ export function renderAuth(main, mode = "login") {
             <button class="pill solid lg" type="submit" id="authBtn" style="width:100%;margin-top:6px">${isReg ? "Create account →" : "Sign in →"}</button>
           </form>
           <p class="small muted mt-6 mb-0">
-            ${isReg ? `Already have an account? <a href="#/login">Sign in</a>` : `New here? <a href="#/register">Create an account</a>`}
+            ${isReg
+              ? `Already have an account? <a href="#/login">Sign in</a>`
+              : `New here? <a href="#/register">Create an account</a> &middot; <a href="#/forgot-password">Forgot password?</a>`}
           </p>
         </div>
       </div>
@@ -244,6 +246,86 @@ export function renderAuth(main, mode = "login") {
       location.hash = "#/overview";
     } catch (err) {
       errBox.innerHTML = `<div class="adv high" role="alert">${esc(err.message)}</div>`;
+    }
+  };
+}
+
+export function renderForgotPassword(main) {
+  main.innerHTML = `
+    <div class="wrap"><div class="auth-wrap"><div class="panel">
+      <p class="label muted mb-2">Account Recovery</p>
+      <h1 class="display sm" style="margin-bottom:14px">Reset your<br>password.</h1>
+      <p class="small muted mb-6">Enter your account email. We will send reset instructions when the account exists.</p>
+      <div id="resetErr"></div>
+      <form class="form-grid" id="forgotForm" novalidate>
+        <label class="fld"><span>Email</span><input name="email" type="email" required autocomplete="email"></label>
+        <button class="pill solid lg" type="submit" id="forgotBtn" style="width:100%">Send reset link</button>
+      </form>
+      <p class="small muted mt-6"><a href="#/login">Return to sign in</a></p>
+    </div></div></div>
+  `;
+  animateView(main);
+  const form = main.querySelector("#forgotForm");
+  const err = main.querySelector("#resetErr");
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    err.innerHTML = "";
+    const email = String(new FormData(form).get("email") || "").trim();
+    if (!email.includes("@")) {
+      err.innerHTML = `<div class="adv high">Enter a valid email address.</div>`;
+      return;
+    }
+    try {
+      await withBusy(form.querySelector("#forgotBtn"), "Sending…", () =>
+        api("/auth/password-reset/request", { method: "POST", json: { email } })
+      );
+      err.innerHTML = `<div class="adv pass">If the account exists, password reset instructions have been sent.</div>`;
+      form.reset();
+    } catch (requestError) {
+      err.innerHTML = `<div class="adv high" role="alert">${esc(requestError.message)}</div>`;
+    }
+  };
+}
+
+export function renderResetPassword(main) {
+  const token = new URLSearchParams(location.hash.split("?")[1] || "").get("token") || "";
+  main.innerHTML = `
+    <div class="wrap"><div class="auth-wrap"><div class="panel">
+      <p class="label muted mb-2">Account Recovery</p>
+      <h1 class="display sm" style="margin-bottom:14px">Choose a new<br>password.</h1>
+      <div id="resetErr"></div>
+      <form class="form-grid" id="resetForm" novalidate>
+        <label class="fld"><span>New password <em>(8+ characters)</em></span>
+          <input name="password" type="password" required minlength="8" autocomplete="new-password">
+        </label>
+        <button class="pill solid lg" type="submit" id="resetBtn" style="width:100%">Update password</button>
+      </form>
+      <p class="small muted mt-6"><a href="#/login">Return to sign in</a></p>
+    </div></div></div>
+  `;
+  animateView(main);
+  const form = main.querySelector("#resetForm");
+  const err = main.querySelector("#resetErr");
+  form.onsubmit = async (e) => {
+    e.preventDefault();
+    err.innerHTML = "";
+    const password = String(new FormData(form).get("password") || "");
+    if (!token) {
+      err.innerHTML = `<div class="adv high">This reset link is missing or invalid.</div>`;
+      return;
+    }
+    if (password.length < 8) {
+      err.innerHTML = `<div class="adv high">Password must be at least 8 characters.</div>`;
+      return;
+    }
+    try {
+      await withBusy(form.querySelector("#resetBtn"), "Updating…", () =>
+        api("/auth/password-reset/confirm", { method: "POST", json: { token, password } })
+      );
+      toast("Password updated.", "success");
+      location.hash = "#/login";
+    } catch (requestError) {
+      err.innerHTML = `<div class="adv high" role="alert">${esc(requestError.message)}</div>`;
     }
   };
 }
