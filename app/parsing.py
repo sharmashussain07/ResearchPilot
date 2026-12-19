@@ -92,6 +92,9 @@ def extract_text(path: Path) -> tuple[str, dict, list[dict]]:
         if reader.is_encrypted:
             raise ValueError("The PDF is password-protected. Please upload an unlocked copy.")
         raw_pages = [(p.extract_text() or "").replace("\x00", "") for p in reader.pages]
+        # Multi-column heuristic check: if many lines are very short or have wide column gaps, try layout mode if cleaner
+        if raw_pages and any("   " in ln for ln in raw_pages[0].splitlines()[:20]):
+            meta["multi_column_hint"] = True
         meta["pages"] = len(raw_pages)
         for idx, pt in enumerate(raw_pages, start=1):
             pages.append({"page_no": idx, "text": pt})
@@ -100,6 +103,24 @@ def extract_text(path: Path) -> tuple[str, dict, list[dict]]:
         if info and info.title:
             meta["doc_title"] = str(info.title).strip()
         words_total = len(text.split())
+        if words_total < 150 and len(raw_pages) > 0:
+            # Optional OCR fallback when pytesseract + pdf2image are installed
+            ocr_text_pages: list[str] = []
+            try:
+                from pdf2image import convert_from_path  # type: ignore
+                import pytesseract  # type: ignore
+
+                imgs = convert_from_path(str(path), first_page=1, last_page=min(15, len(raw_pages)))
+                for img in imgs:
+                    ocr_text_pages.append(pytesseract.image_to_string(img) or "")
+            except Exception:
+                ocr_text_pages = []
+            if sum(len(p.split()) for p in ocr_text_pages) >= 150:
+                pages = [{"page_no": idx, "text": pt} for idx, pt in enumerate(ocr_text_pages, start=1)]
+                text = "\n".join(ocr_text_pages)
+                meta["ocr_used"] = True
+                words_total = len(text.split())
+
         if words_total < 150:
             if len(raw_pages) > 0:
                 meta["is_scanned"] = True
@@ -181,15 +202,174 @@ def find_keywords(text: str) -> list[str]:
     return [p.strip(" .") for p in parts if 2 < len(p.strip()) < 60][:12]
 
 
-def find_title(text: str, meta: dict) -> str:
-    dt = meta.get("doc_title", "")
-    if dt and 10 <= len(dt) <= 250 and not re.search(r"\.(docx?|pdf|tex)$|^untitled|microsoft word", dt, re.I):
-        return dt
-    for ln in text.splitlines()[:14]:
-        ln = ln.strip()
-        if 12 <= len(ln) <= 220 and not re.match(r"(abstract|keywords|\d)", ln, re.I):
-            return ln
-    return ""
+_INVALID_TITLE_PAT = re.compile(
+    r"^(?:\(?\s*anonymous(?:\s+authors?)?\s*\)?|blind\s*review|double[- ]blind|"
+    r"untitled(?:\s+document)?|no\s+title|microsoft\s+word.*|latex.*|"
+    r"manuscript|research\s+paper|draft|paper|document|insert\s+title(?:\s+here)?|"
+    r"title|author[s]?|none|n/?a)$|\.(docx?|pdf|tex|rtf|txt)$",
+    re.I,
+)
+
+_BOILERPLATE_LINE_PAT = re.compile(
+    r"^(?:abstract|keywords?|key\s*words|index\s*terms|introduction|\d+(?:\.\d+)*\s*$|"
+    r"page\s+\d+|arxiv:|preprint|submitted\s+to|under\s+review|confidential|"
+    r"©|copyright)|\b(?:corresponding\s+author|author\s+name)\b|https?://|^doi:",
+    re.I,
+)
+
+_AFFILIATION_LINE_PAT = re.compile(
+    r"\b(?:university|department(?:\s+of)?|institute(?:\s+of)?|institution|school\s+of|faculty\s+of|"
+    r"hospital|laboratory|college(?:\s+of)?|orcid|gmail\.com|edu\.|ac\.|e-?mail)\b|@|\x7f|"
+    r"\[(?:author|department|institution|affiliation|corresponding)",
+    re.I,
+)
+
+_ALGO_MODEL_PAT = re.compile(
+    r"\b(?:QCNN|Quantum[- ]Classical\s+Neural\s+Network|Quantum\s+(?:Convolutional\s+)?Neural\s+Network|"
+    r"Convolutional\s+Neural\s+Network|CNN|Vision\s+Transformer|ViT|Swin\s+Transformer|"
+    r"ResNet(?:-?\d+)?|DenseNet(?:-?\d+)?|EfficientNet(?:-?B\d)?|VGG(?:-?\d+)?|Inception(?:-?v\d)?|"
+    r"U-?Net|MobileNet|YOLO|Transformer|BERT|RoBERTa|GPT|LSTM|GRU|GNN|GCN|GraphSAGE|GAT|"
+    r"Diffusion\s+Model|GAN|VAE|Random\s+Forest|XGBoost|LightGBM|SVM|Support\s+Vector\s+Machine|"
+    r"Grad-?CAM|SHAP|LIME|Reinforcement\s+Learning|Transfer\s+Learning|Contrastive\s+Learning|"
+    r"Federated\s+Learning|Meta-?Learning|Self-Supervised\s+Learning|Attention\s+Mechanism)\b",
+    re.I,
+)
+
+
+def is_valid_title(title: str | None) -> bool:
+    """Return True if title looks like a real manuscript title rather than a placeholder/boilerplate."""
+    if not title:
+        return False
+    t = re.sub(r"\s+", " ", title).strip(" .:-–—")
+    if not (10 <= len(t) <= 260):
+        return False
+    if _INVALID_TITLE_PAT.search(t):
+        return False
+    # Reject bare filenames or paths
+    if "/" in t or "\\" in t:
+        return False
+    # Reject emails / URLs / DOIs
+    if "@" in t or re.search(r"https?://|^10\.\d{4,9}/", t, re.I):
+        return False
+    # Reject section headers like "ABSTRACT" or "1. INTRODUCTION"
+    if canon_name(re.sub(r"^\d+(?:\.\d+)*[.)]?\s*", "", t)):
+        return False
+    alpha_words = re.findall(r"[A-Za-z]{2,}", t)
+    if len(alpha_words) < 3:
+        return False
+    return True
+
+
+def _clean_filename_title(filename: str) -> str:
+    if not filename:
+        return ""
+    stem = Path(filename).stem
+    # Strip trailing draft/version markers when turning a descriptive filename into a fallback title
+    cleaned = re.sub(r"[_\-]+", " ", stem)
+    cleaned = re.sub(r"\b(?:draft|final|v\d+|rev\d+|copy)\b", "", cleaned, flags=re.I)
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned if is_valid_title(cleaned) else ""
+
+
+def _extract_first_page_title(text: str, pages: list[dict] | None = None) -> str:
+    """Extract likely paper title from the top of page 1 before Abstract/Introduction."""
+    first_page = (pages[0].get("text", "") if pages else "") or text[:4500]
+    raw_lines = [re.sub(r"\s+", " ", ln).strip() for ln in first_page.splitlines()]
+
+    # Collect pre-abstract lines
+    pre_lines: list[str] = []
+    for ln in raw_lines[:30]:
+        if not ln:
+            if pre_lines:
+                pre_lines.append("")
+            continue
+        if re.match(r"^(?:abstract|keywords?|key\s*words|index\s*terms|(?:1|I)[.)]?\s+introduction)\b", ln, re.I):
+            break
+        if _BOILERPLATE_LINE_PAT.search(ln) or _AFFILIATION_LINE_PAT.search(ln):
+            if pre_lines:
+                pre_lines.append("")
+            continue
+        # Skip pure author-marker / superscript lines like "1, 2*" or "John Doe1, Jane Smith2"
+        if re.fullmatch(r"[\d,\s*†‡]+", ln) or ("," in ln and len(ln.split(",")) >= 3 and len(ln) < 90 and not re.search(r"\b(?:for|using|with|via|based|analysis|detection|classification|learning)\b", ln, re.I)):
+            if pre_lines:
+                pre_lines.append("")
+            continue
+        pre_lines.append(ln)
+
+    # Group contiguous non-empty lines and evaluate all 1..3 line spans
+    groups: list[list[str]] = []
+    cur: list[str] = []
+    for ln in pre_lines:
+        if not ln:
+            if cur:
+                groups.append(cur)
+                cur = []
+        else:
+            cur.append(ln)
+    if cur:
+        groups.append(cur)
+
+    blocks: list[tuple[int, str]] = []
+    for g_idx, grp in enumerate(groups[:4]):
+        for start in range(min(3, len(grp))):
+            for span in (1, 2, 3):
+                if start + span <= len(grp):
+                    blocks.append((g_idx * 3 + start, " ".join(grp[start : start + span])))
+
+    best = ""
+    best_score = -1.0
+    for pos_idx, blk in blocks:
+        if not is_valid_title(blk):
+            continue
+        if "[" in blk and "]" in blk and re.search(r"\[(?:author|name|department|institution|email)", blk, re.I):
+            continue
+        words_cnt = len(blk.split())
+        if words_cnt > 28:
+            continue
+        score = 10.0 - pos_idx * 1.2
+        if 5 <= words_cnt <= 22:
+            score += 3.0
+        # Prefer complete multi-line title blocks over truncated single-line prefixes
+        n_lines = blk.count("\n") + 1
+        score += 0.4 * len(blk.split())
+        if words_cnt >= 8:
+            score += 1.5
+        # Penalize titles ending on dangling prepositions/articles/conjunctions
+        if re.search(r"\b(?:for|of|in|on|with|and|or|to|via|using|from|a|an|the|binary)\s*$", blk, re.I):
+            score -= 4.0
+        if not blk.endswith("."):
+            score += 1.5
+        if ":" in blk or "-" in blk:
+            score += 0.5
+        if score > best_score:
+            best_score = score
+            best = blk
+    return best
+
+
+def find_title_with_source(text: str, meta: dict, pages: list[dict] | None = None, filename: str = "") -> tuple[str, str]:
+    """Extract paper title reliably without trusting '(ANONYMOUS)' or placeholder PDF metadata."""
+    # 1. Prefer first-page structural title
+    fp_title = _extract_first_page_title(text, pages)
+    if fp_title:
+        return fp_title, "first_page"
+
+    # 2. Fall back to embedded PDF/DOCX metadata only if valid (rejects '(ANONYMOUS)', 'Untitled', etc.)
+    dt = re.sub(r"\s+", " ", meta.get("doc_title", "") or "").strip()
+    if is_valid_title(dt):
+        return dt, "pdf_metadata"
+
+    # 3. Fall back to descriptive filename if available
+    fn_title = _clean_filename_title(filename)
+    if fn_title:
+        return fn_title, "filename_fallback"
+
+    return "", "missing"
+
+
+def find_title(text: str, meta: dict, pages: list[dict] | None = None, filename: str = "") -> str:
+    title, _ = find_title_with_source(text, meta, pages=pages, filename=filename)
+    return title
 
 
 def _first_matching_sentence(text: str, pattern: str, limit: int = 1) -> list[str]:
@@ -204,7 +384,59 @@ def _first_matching_sentence(text: str, pattern: str, limit: int = 1) -> list[st
     return out
 
 
-def extract_structured_elements(text: str, sections: dict, abstract: str) -> dict:
+_DYNAMIC_TOOL_PAT = re.compile(
+    r"\b(?:using|via|applying|with|employing|implemented\s+(?:in|with)|simulated\s+(?:in|with|using))\s+"
+    r"(?:a|an|the)?\s*([A-Z][A-Za-z0-9\-]{1,24}(?:\s+[A-Z0-9][A-Za-z0-9\-]{1,20}){0,2})",
+)
+
+_DYNAMIC_DATASET_PAT = re.compile(
+    r"\b(?:on|from|using|across)\s+(?:the\s+)?([A-Z][A-Za-z0-9\-]{2,24}(?:\s+[A-Z0-9][A-Za-z0-9\-]{1,20})?)\s+"
+    r"(?:dataset|data\s*set|corpus|database|benchmark|survey|cohort|panel|archive|repository|index)\b",
+)
+
+_DOMAIN_STOP = {
+    "this", "that", "with", "from", "into", "their", "there", "these", "those", "which", "where",
+    "when", "while", "using", "used", "based", "paper", "study", "work", "research", "approach",
+    "method", "methods", "methodology", "proposed", "propose", "present", "presents", "novel",
+    "results", "result", "analysis", "evaluation", "performance", "data", "dataset", "experiments",
+    "experimental", "problem", "challenge", "solution", "different", "various", "several",
+    "abstract", "introduction", "conclusion", "future", "further", "across", "between", "within",
+    "through", "over", "under", "however", "moreover", "therefore", "although", "show", "shows",
+    "demonstrate", "achieve", "effective", "efficient", "significant", "model", "models", "system",
+}
+
+
+def infer_domain_profile(title: str, abstract: str, keywords: list[str], text: str) -> dict:
+    """Dynamically infer the manuscript's research domain & subdomain keyphrases without a fixed domain whitelist."""
+    from collections import Counter
+
+    focus_text = " ".join([title or "", title or "", " ".join(keywords or []), abstract or "", text[:2500]])
+    tokens = [
+        t for t in re.findall(r"[a-z][a-z0-9\-]{2,}", focus_text.lower())
+        if t not in _DOMAIN_STOP and not t.isdigit()
+    ]
+    # Build meaningful bigrams from title + abstract + keywords
+    bi_source = " ".join([title or "", " ".join(keywords or []), abstract or ""])
+    bi_tokens = re.findall(r"[a-z][a-z0-9\-]{2,}", bi_source.lower())
+    bigrams = [
+        f"{bi_tokens[i]} {bi_tokens[i + 1]}"
+        for i in range(len(bi_tokens) - 1)
+        if bi_tokens[i] not in _DOMAIN_STOP and bi_tokens[i + 1] not in _DOMAIN_STOP
+    ]
+    top_bigrams = [bg for bg, cnt in Counter(bigrams).most_common(6) if cnt >= 1]
+    top_unigrams = [ug for ug, _ in Counter(tokens).most_common(10)]
+
+    # Prefer explicit keywords + top bigrams for a concise, human-readable domain profile
+    domain_phrases = list(dict.fromkeys([*(k.strip() for k in (keywords or [])[:4] if k.strip()), *top_bigrams[:4]]))[:6]
+    primary_focus = domain_phrases[0] if domain_phrases else (" ".join(top_unigrams[:3]) if top_unigrams else "")
+    return {
+        "primary_focus": primary_focus,
+        "domain_keyphrases": domain_phrases or top_unigrams[:5],
+        "top_terms": top_unigrams[:10],
+    }
+
+
+def extract_structured_elements(text: str, sections: dict, abstract: str, title: str = "", keywords: list[str] | None = None) -> dict:
     """Identify research problem, objectives, questions, dataset info, experimental setup, and limitations."""
     intro = sections.get("introduction", "") or text[:5000]
     method = sections.get("method", "")
@@ -224,23 +456,57 @@ def extract_structured_elements(text: str, sections: dict, abstract: str) -> dic
         [s.strip() for s in sections.get("research_questions", "").splitlines() if len(s.strip()) > 15][:5]
         or _first_matching_sentence(text, r"research question|hypothes[ie]s|\bRQ\s?\d", 4)
     )
+    dyn_datasets = [m.strip() for m in _DYNAMIC_DATASET_PAT.findall(abstract + " " + method[:4000] + " " + results[:3000])]
     dataset_txt = sections.get("dataset", "")[:600] or " ".join(
-        _first_matching_sentence(method + " " + results, r"\b(data ?set|corpus|participants|respondents|samples? collected|benchmark data)\b", 2)
-    )
+        _first_matching_sentence(method + " " + results, r"\b(data ?set|corpus|participants|respondents|samples? collected|benchmark data|survey|panel|cohort)\b", 2)
+    ) or (", ".join(dict.fromkeys(dyn_datasets[:4])) if dyn_datasets else "")
     setup_txt = sections.get("experimental_setup", "")[:600] or " ".join(
-        _first_matching_sentence(method + " " + results, r"\b(hyper-?parameter|learning rate|batch size|train[/ -]test|split|cross-validation|baseline|hardware|GPU|implementation details)\b", 2)
+        _first_matching_sentence(method + " " + results, r"\b(hyper-?parameter|learning rate|batch size|train[/ -]test|split|cross-validation|baseline|hardware|GPU|implementation details|simulation|regression|specimen|protocol)\b", 2)
     )
     limits_txt = sections.get("limitations", "")[:600] or " ".join(
-        _first_matching_sentence(text, r"\b(limitations?|threats to validity|shortcoming|future work)\b", 2)
+        _first_matching_sentence(text, r"\b(limitations?|threats to validity|shortcoming|constraints?)\b", 2)
     )
+    future_txt = " ".join(
+        _first_matching_sentence(
+            (sections.get("conclusion", "") + " " + sections.get("limitations", "") + " " + text[-4000:]),
+            r"\b(future work|future direction|in future|extend this|further (?:study|investigation|research)|promising direction)\b",
+            2,
+        )
+    )
+    algos_seen: list[str] = []
+    for m in _ALGO_MODEL_PAT.findall(abstract + " " + method[:4000]):
+        norm = m.upper() if len(m) <= 4 else m.strip()
+        if norm.lower() not in {a.lower() for a in algos_seen}:
+            algos_seen.append(norm)
+    for m in _DYNAMIC_TOOL_PAT.findall(abstract + " " + method[:4000]):
+        cand = m.strip(" .,:;")
+        if 2 <= len(cand) <= 35 and cand.lower() not in _DOMAIN_STOP and cand.lower() not in {a.lower() for a in algos_seen}:
+            algos_seen.append(cand)
+
+    domain_profile = infer_domain_profile(title, abstract, keywords or [], text)
+
+    metric_hits = re.findall(
+        r"\b(accuracy|F1(?:-?score)?|precision|recall|ROC-?AUC|AUC|RMSE|MAE|MSE|R2|BLEU|ROUGE|"
+        r"IoU|Dice|p-?value|confidence interval|standard deviation|effect size|elasticity|throughput|latency)\b",
+        results + " " + abstract,
+        re.I,
+    )
+    eval_metrics = list(dict.fromkeys(m.strip() for m in metric_hits))[:10]
+    results_sum = " ".join(_first_matching_sentence(results or abstract, r"\b(achiev|improv|outperform|result|show|indicat|significant|accuracy|error|effect)\b", 2))
 
     return {
         "research_problem": problem_txt.strip()[:600],
         "research_objectives": obj_txt.strip()[:600],
         "research_questions": rq_list,
+        "methodology_summary": method.strip()[:600],
+        "algorithms_models": algos_seen[:12],
         "dataset_info": dataset_txt.strip()[:600],
         "experimental_setup": setup_txt.strip()[:600],
+        "evaluation_metrics": eval_metrics,
+        "results_summary": results_sum.strip()[:600],
         "limitations_summary": limits_txt.strip()[:600],
+        "future_work": future_txt.strip()[:600],
+        "domain_profile": domain_profile,
     }
 
 
@@ -273,24 +539,42 @@ def parse_references(sections: dict) -> list[dict]:
     return refs
 
 
-def parse_manuscript(path: Path) -> dict:
+def parse_manuscript(path: Path, filename: str = "") -> dict:
     text, meta, pages = extract_text(path)
     sections, section_pages = split_sections_with_pages(text, pages)
     abstract = find_abstract(text, sections)
     keywords = find_keywords(text)
-    title = find_title(text, meta)
+    title, title_source = find_title_with_source(text, meta, pages=pages, filename=filename or path.name)
     refs = parse_references(sections)
-    structured = extract_structured_elements(text, sections, abstract)
+    structured = extract_structured_elements(text, sections, abstract, title=title, keywords=keywords)
 
     warnings = []
     if meta.get("low_text_density"):
         warnings.append("Low text density detected; some pages may be scanned images")
+    if title_source == "missing":
+        warnings.append("Could not reliably extract manuscript title; please enter or confirm the title.")
+    elif title_source == "filename_fallback":
+        warnings.append("PDF metadata and first page lacked a clear title; derived title from filename — please confirm.")
     for key in ("abstract", "introduction", "method", "results", "conclusion", "references"):
         if key == "abstract":
             if not abstract:
                 warnings.append("No abstract found")
         elif key not in sections:
             warnings.append(f"No '{key}' heading detected")
+
+    extraction_status = "ok"
+    if title_source == "missing" and not abstract:
+        extraction_status = "failed"
+    elif title_source in ("missing", "filename_fallback") or not abstract:
+        extraction_status = "partial"
+
+    field_status = {
+        "title": "extracted" if title_source in ("first_page", "pdf_metadata") else ("inferred" if title_source == "filename_fallback" else "missing"),
+        "abstract": "extracted" if abstract else "missing",
+        "keywords": "extracted" if keywords else "missing",
+        "methodology": "extracted" if sections.get("method") else ("inferred" if (structured.get("methodology_summary") or structured.get("algorithms_models")) else "missing"),
+        "objectives": "extracted" if sections.get("objectives") else ("inferred" if structured.get("research_objectives") else "missing"),
+    }
 
     # Store compact page snippets/lengths in meta (full page text truncated safely for large PDFs)
     page_store = [{"page_no": pg["page_no"], "text": pg["text"][:25000]} for pg in pages[:120]]
@@ -301,6 +585,9 @@ def parse_manuscript(path: Path) -> dict:
             **meta,
             "words": len(text.split()),
             "warnings": warnings,
+            "title_source": title_source,
+            "extraction_status": extraction_status,
+            "field_status": field_status,
             "section_pages": section_pages,
             "structured": structured,
             "pages_data": page_store,

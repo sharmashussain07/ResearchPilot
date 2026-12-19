@@ -117,7 +117,8 @@ def paper_out(p, full=False):
 
 
 async def ingest(file: UploadFile) -> tuple[Path, str]:
-    ext = Path(file.filename or "").suffix.lower()
+    safe_name = Path(file.filename or "upload").name
+    ext = Path(safe_name).suffix.lower()
     if ext not in ALLOWED_EXT:
         raise HTTPException(400, "Only PDF and DOCX files are supported.")
     data = await file.read()
@@ -127,13 +128,13 @@ async def ingest(file: UploadFile) -> tuple[Path, str]:
         raise HTTPException(400, "The file content does not match its extension.")
     path = UPLOAD_DIR / f"{uuid.uuid4().hex}{ext}"
     path.write_bytes(data)
-    return path, file.filename
+    return path, safe_name
 
 
 def fill_version(v: PaperVersion):
     v.status = "Extracting"
     try:
-        parsed = parse_manuscript(Path(v.path))
+        parsed = parse_manuscript(Path(v.path), filename=v.filename or "")
     except Exception as e:
         v.status, v.error = "Failed", str(e)[:300]
         return None
@@ -192,8 +193,12 @@ class MetaIn(BaseModel):
 @router.patch("/papers/{pid}")
 def edit_meta(pid: int, body: MetaIn, u: User = Depends(current_user), db: Session = Depends(get_db)):
     p = get_paper(db, u, pid)
-    for k, v in body.model_dump(exclude_none=True).items():
+    updates = body.model_dump(exclude_none=True)
+    for k, v in updates.items():
         setattr(p, k, v)
+    # Invalidate cached literature when paper metadata changes so searches stay accurate
+    if updates and p.versions:
+        p.versions[-1].related = None
     db.commit()
     return paper_out(p, full=True)
 

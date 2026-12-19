@@ -74,7 +74,11 @@ class StructuredUnderstanding(BaseModel):
     research_questions: list[str] = Field(default_factory=list)
     dataset_info: str = ""
     experimental_setup: str = ""
+    evaluation_metrics: list[str] = Field(default_factory=list)
+    results_summary: str = ""
     limitations_summary: str = ""
+    future_work: str = ""
+    domain_profile: dict = Field(default_factory=dict)
     detected_sections: list[str] = Field(default_factory=list)
     missing_sections: list[str] = Field(default_factory=list)
     section_pages: dict[str, int] = Field(default_factory=dict)

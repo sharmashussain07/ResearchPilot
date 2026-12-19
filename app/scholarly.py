@@ -6,17 +6,50 @@
 - Deduplicates and merges metadata across sources without fabricating fields.
 - Handles missing abstracts, 429 rate limits, timeouts, and unavailable services.
 """
+import logging
 import re
 import time
+from collections import Counter
 from urllib.parse import quote
 import httpx
 from . import config
+from .parsing import is_valid_title
+
+logger = logging.getLogger("researchpilot.scholarly")
 
 OPENALEX_BASE = "https://api.openalex.org"
 CROSSREF_BASE = "https://api.crossref.org"
 S2_BASE = "https://api.semanticscholar.org/graph/v1"
 _cache: dict = {}
-TTL = 3600
+TTL = config.SCHOLARLY_CACHE_TTL
+
+_GENERIC_ACADEMIC_STOP = {
+    "the", "and", "for", "are", "but", "not", "you", "all", "can", "had", "her", "was", "one",
+    "our", "out", "has", "have", "been", "were", "will", "with", "they", "from", "into", "this",
+    "that", "their", "there", "these", "those", "which", "where", "when", "while", "using", "used", "based", "paper", "study", "work", "research", "approach",
+    "method", "methods", "methodology", "proposed", "propose", "present", "presents", "novel",
+    "new", "system", "model", "models", "framework", "results", "result", "analysis", "evaluation",
+    "performance", "accuracy", "data", "dataset", "datasets", "experiments", "experimental",
+    "problem", "challenge", "challenges", "solution", "different", "various", "several",
+    "high", "low", "better", "improved", "improve", "improvement", "compare", "compared",
+    "comparison", "show", "shows", "shown", "demonstrate", "demonstrates", "achieve", "achieves",
+    "achieved", "effective", "efficient", "however", "moreover", "therefore", "although",
+    "anonymous", "draft", "manuscript", "untitled", "review", "abstract", "introduction",
+    "conclusion", "future", "further", "across", "between", "within", "through", "over", "under",
+}
+
+_METHOD_ONLY_TERMS = {
+    "cnn", "qcnn", "resnet", "densenet", "efficientnet", "vgg", "unet", "vit", "transformer",
+    "bert", "roberta", "gpt", "lstm", "gru", "gnn", "gcn", "graphsage", "gat", "gan", "vae",
+    "svm", "xgboost", "random", "forest", "hybrid", "quantum", "classical", "convolutional",
+    "neural", "network", "networks", "deep", "learning", "machine", "artificial", "intelligence",
+    "classification", "classifier", "detection", "segmentation", "prediction", "binary", "multi",
+    "image", "images", "imaging", "feature", "features", "extraction", "architecture", "attention",
+    "variational", "circuit", "circuits", "algorithm", "algorithms", "training", "validation",
+    "regression", "simulation", "survey", "optimization", "modeling", "modelling", "statistical",
+    "empirical", "comparative", "finite", "element", "protocol", "sensor", "estimation",
+    "bayesian", "monte", "carlo", "numerical", "analytical", "qualitative", "quantitative",
+}
 
 
 class ScholarlyError(Exception):
@@ -283,15 +316,69 @@ def get_sources(ids):
     return [normalize_source(s) for s in data.get("results", [])]
 
 
-def build_queries(title, keywords, abstract):
-    qs = []
-    if title:
-        qs.append(re.sub(r"[^\w\s-]", " ", title)[:200].strip())
-    if keywords:
-        qs.append(" ".join(keywords[:6]).strip())
-    if not qs and abstract:
-        qs.append(" ".join(abstract.split()[:25]).strip())
-    return [q for q in qs if q]
+def _normalize_query(q: str, max_len: int = 180) -> str:
+    cleaned = re.sub(r"[^\w\s-]", " ", q or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned[:max_len].strip()
+
+
+def _domain_terms(text: str) -> list[str]:
+    tokens = re.findall(r"[a-z0-9]{3,}", (text or "").lower())
+    return [t for t in tokens if t not in _GENERIC_ACADEMIC_STOP and not t.isdigit()]
+
+
+def build_queries(
+    title: str | None,
+    keywords: list[str] | None,
+    abstract: str | None,
+    methodology: str = "",
+    problem: str = "",
+    algorithms: list[str] | None = None,
+) -> list[str]:
+    """Build complementary, normalized domain queries without using placeholder/anonymous titles."""
+    qs: list[str] = []
+
+    # 1. Validated title query (never use '(ANONYMOUS)' or placeholder titles)
+    if title and is_valid_title(title):
+        q_title = _normalize_query(title, 180)
+        if q_title:
+            qs.append(q_title)
+
+    # 2. Explicit keywords query
+    clean_kw = [k.strip() for k in (keywords or []) if k and k.strip() and k.strip().lower() not in _GENERIC_ACADEMIC_STOP]
+    if clean_kw:
+        q_kw = _normalize_query(" ".join(clean_kw[:6]), 160)
+        if q_kw:
+            qs.append(q_kw)
+
+    # 3. Core domain terms from abstract + problem + title
+    content_blob = " ".join([title if (title and is_valid_title(title)) else "", abstract or "", problem or ""])
+    freq = Counter(_domain_terms(content_blob))
+    top_terms = [t for t, _ in freq.most_common(10)]
+    if len(top_terms) >= 2:
+        q_abs = _normalize_query(" ".join(top_terms[:8]), 160)
+        if q_abs:
+            qs.append(q_abs)
+
+    # 4. Methodology & algorithms query
+    algo_list = [a.strip() for a in (algorithms or []) if a and a.strip()]
+    method_terms = [t for t, _ in Counter(_domain_terms(methodology)).most_common(6)]
+    combined_method = list(dict.fromkeys(algo_list[:4] + method_terms[:5] + top_terms[:3]))
+    if len(combined_method) >= 2:
+        q_meth = _normalize_query(" ".join(combined_method[:8]), 160)
+        if q_meth:
+            qs.append(q_meth)
+
+    # Deduplicate while preserving order and rejecting single-generic-word queries
+    seen: set[str] = set()
+    final: list[str] = []
+    for q in qs:
+        key = q.lower()
+        terms = _domain_terms(q)
+        if key not in seen and len(q) >= 5 and (len(terms) >= 2 or len(q.split()) >= 2):
+            seen.add(key)
+            final.append(q)
+    return final[:4]
 
 
 def _merge_record(existing: dict, incoming: dict) -> None:
@@ -344,23 +431,259 @@ def _dedupe_works(works: list[dict], exclude_title: str = "") -> list[dict]:
     return out
 
 
-def related_for(title, keywords, abstract, limit=30):
-    queries = build_queries(title, keywords, abstract)
-    if not queries:
-        raise ScholarlyError("Add a title, abstract or keywords first.")
+def _is_valid_work(w: dict) -> bool:
+    """Validate retrieved work metadata so malformed/placeholder entries are excluded."""
+    title = (w.get("title") or "").strip()
+    if len(title) < 8 or title.lower() in {"(untitled)", "untitled", "unknown", "(anonymous)", "anonymous"}:
+        return False
+    if not (w.get("url") or w.get("doi") or w.get("id")):
+        return False
+    return True
 
+
+def _jaccard(a: set[str], b: set[str]) -> float:
+    if not a or not b:
+        return 0.0
+    return len(a & b) / len(a | b)
+
+
+def score_and_filter_works(
+    works: list[dict],
+    title: str | None,
+    keywords: list[str] | None,
+    abstract: str | None,
+    methodology: str = "",
+    problem: str = "",
+    algorithms: list[str] | None = None,
+    min_relevance: float | None = None,
+) -> tuple[list[dict], dict]:
+    """Score retrieved works using semantic + title + abstract + keyword/method signals and filter irrelevant items."""
+    threshold = config.MIN_PAPER_RELEVANCE_SCORE if min_relevance is None else float(min_relevance)
+    valid_title = title if (title and is_valid_title(title)) else ""
+
+    mine_profile = " ".join(
+        [
+            valid_title,
+            " ".join(keywords or []),
+            abstract or "",
+            problem or "",
+            methodology or "",
+            " ".join(algorithms or []),
+        ]
+    ).strip()
+
+    mine_title_terms = set(_domain_terms(valid_title + " " + " ".join(keywords or [])))
+    mine_abs_terms = set(_domain_terms((abstract or "") + " " + (problem or "")))
+    mine_kw_method_terms = set(
+        _domain_terms(" ".join(keywords or []) + " " + " ".join(algorithms or []) + " " + (methodology or ""))
+    )
+    mine_all_domain = mine_title_terms | mine_abs_terms | mine_kw_method_terms
+    dynamic_algo_terms = set(_domain_terms(" ".join(algorithms or [])))
+    method_vocab = _METHOD_ONLY_TERMS | dynamic_algo_terms
+    mine_subject_terms = {t for t in mine_all_domain if t not in method_vocab}
+
+    # Use existing embedding/TF-IDF similarity engine if available
+    sem_scores: list[float] = [0.0] * len(works)
+    sim_engine = "lexical-fallback"
+    if works and mine_profile:
+        try:
+            from . import embeddings
+
+            work_docs = [
+                f"{w.get('title', '')} {' '.join(w.get('topics') or [])} {w.get('abstract', '')}"
+                for w in works
+            ]
+            vecs, eng = embeddings.embed_texts([mine_profile] + work_docs, db=None)
+            if vecs is not None and len(vecs) == len(works) + 1:
+                mv = vecs[0]
+                sem_scores = [max(0.0, embeddings._cosine_vec(mv, tv)) for tv in vecs[1:]]
+                sim_engine = eng
+            else:
+                mat = embeddings._tfidf_pairwise([mine_profile], work_docs)
+                sem_scores = [max(0.0, float(mat[0, i])) for i in range(len(works))]
+                sim_engine = "tfidf-cosine"
+        except Exception as e:
+            logger.warning("Semantic scoring fallback triggered: %s", e)
+
+    kept: list[dict] = []
+    rejected_examples: list[dict] = []
+    decisions: list[dict] = []
+    manual_review_count = 0
+
+    for idx, w in enumerate(works):
+        if not _is_valid_work(w):
+            decisions.append({
+                "id": w.get("id"),
+                "title": w.get("title") or "(invalid)",
+                "doi": w.get("doi"),
+                "url": w.get("url"),
+                "year": w.get("year"),
+                "relevance_score": 0.0,
+                "decision": "rejected",
+                "reason": "Invalid or placeholder paper metadata.",
+            })
+            continue
+
+        w_title_terms = set(_domain_terms(w.get("title") or ""))
+        w_abs_terms = set(_domain_terms((w.get("abstract") or "") + " " + " ".join(w.get("topics") or [])))
+        w_all_terms = w_title_terms | w_abs_terms
+
+        sem = min(1.0, sem_scores[idx])
+        title_sim = _jaccard(mine_title_terms, w_title_terms) if mine_title_terms else _jaccard(mine_all_domain, w_title_terms)
+        abs_overlap = len(mine_abs_terms & w_abs_terms) / max(1, min(len(mine_abs_terms), len(w_abs_terms))) if (mine_abs_terms and w_abs_terms) else 0.0
+        kw_method_overlap = (
+            len(mine_kw_method_terms & w_all_terms) / max(1, min(8, len(mine_kw_method_terms)))
+            if mine_kw_method_terms
+            else 0.0
+        )
+
+        shared_domain = sorted(mine_all_domain & w_all_terms, key=len, reverse=True)
+        shared_subject = sorted(mine_subject_terms & w_all_terms, key=len, reverse=True)
+        domain_overlap = min(1.0, len(shared_domain) / 4.0)
+        w_sem, w_dom, w_title, w_abs, w_kw = 0.28, 0.27, 0.20, 0.15, (0.10 if mine_kw_method_terms else 0.0)
+        w_sum = w_sem + w_dom + w_title + w_abs + w_kw
+        raw_score = (
+            w_sem * sem
+            + w_dom * domain_overlap
+            + w_title * title_sim
+            + w_abs * min(1.0, abs_overlap)
+            + w_kw * min(1.0, kw_method_overlap)
+        ) / w_sum
+
+        # Domain compatibility guards:
+        # 1) Reject papers with zero domain-term overlap and weak semantic match
+        domain_penalty_reason = ""
+        if len(shared_domain) == 0 and sem < 0.22:
+            raw_score = min(raw_score, 0.08)
+            domain_penalty_reason = "No domain-term overlap and low semantic similarity."
+        elif len(shared_domain) == 1 and sem < 0.15 and title_sim < 0.10:
+            raw_score = min(raw_score, 0.14)
+            domain_penalty_reason = f"Only 1 weak shared term ({shared_domain[0]})."
+        # 2) If manuscript has clear subject-domain terms, penalize papers that share ONLY generic method terms
+        elif len(mine_subject_terms) >= 3 and len(shared_subject) == 0 and sem < 0.28:
+            raw_score = min(raw_score, 0.14)
+            domain_penalty_reason = (
+                f"Domain mismatch: shares only generic method terms ({', '.join(shared_domain[:4])}), "
+                "no subject-domain overlap."
+            )
+
+        has_abstract = bool((w.get("abstract") or "").strip())
+        if not has_abstract and not (w.get("topics") or []):
+            raw_score *= 0.85
+
+        score = round(min(1.0, max(0.0, raw_score)), 3)
+        breakdown = {
+            "semantic": round(sem, 3),
+            "title": round(title_sim, 3),
+            "abstract": round(min(1.0, abs_overlap), 3),
+            "keyword_method": round(min(1.0, kw_method_overlap), 3),
+        }
+
+        if domain_penalty_reason:
+            reason = f"Rejected ({score:.2f}): {domain_penalty_reason}"
+        elif shared_subject:
+            reason = f"Relevance {score:.2f} (semantic {sem:.2f}; subject terms: {', '.join(shared_subject[:5])})"
+        elif shared_domain:
+            reason = f"Relevance {score:.2f} (semantic {sem:.2f}; shared terms: {', '.join(shared_domain[:5])})"
+        else:
+            reason = f"Relevance {score:.2f} (semantic {sem:.2f} via {', '.join(w.get('sources') or ['OpenAlex'])})"
+
+        if score < threshold:
+            decision = "rejected"
+        elif not has_abstract or score < (threshold + 0.06):
+            decision = "manual_review"
+            manual_review_count += 1
+        else:
+            decision = "accepted"
+
+        logger.info(
+            "Paper relevance [%s] score=%.3f id=%s title=%r reason=%s",
+            decision,
+            score,
+            w.get("doi") or w.get("id"),
+            (w.get("title") or "")[:70],
+            reason,
+        )
+
+        decisions.append({
+            "id": w.get("id"),
+            "title": w.get("title"),
+            "doi": w.get("doi"),
+            "url": w.get("url"),
+            "year": w.get("year"),
+            "relevance_score": score,
+            "decision": decision,
+            "reason": reason,
+        })
+
+        rec = dict(w)
+        rec["relevance_score"] = score
+        rec["relevance_decision"] = decision
+        rec["relevance_breakdown"] = breakdown
+        rec["shared_domain_terms"] = shared_domain[:8]
+        rec["shared_subject_terms"] = shared_subject[:8]
+        rec["inclusion_reason"] = reason
+        rec["why"] = reason
+
+        if score >= threshold:
+            kept.append(rec)
+        else:
+            if len(rejected_examples) < 5:
+                rejected_examples.append({"title": w.get("title"), "score": score, "reason": reason})
+
+    kept.sort(key=lambda x: (-x["relevance_score"], -(x.get("cited_by") or 0)))
+    decisions.sort(key=lambda x: -x["relevance_score"])
+
+    diagnostics = {
+        "total_candidates_after_dedupe": len(works),
+        "relevant_count": len(kept),
+        "rejected_count": len(works) - len(kept),
+        "manual_review_count": manual_review_count,
+        "min_relevance_threshold": threshold,
+        "relevance_engine": sim_engine,
+        "rejected_sample": rejected_examples,
+        "decisions": decisions[:40],
+    }
+    logger.info(
+        "Literature relevance filter: kept=%d/%d (threshold=%.2f, engine=%s)",
+        len(kept),
+        len(works),
+        threshold,
+        sim_engine,
+    )
+    return kept, diagnostics
+
+
+def related_for(
+    title: str | None,
+    keywords: list[str] | None,
+    abstract: str | None,
+    limit: int | None = None,
+    methodology: str = "",
+    problem: str = "",
+    algorithms: list[str] | None = None,
+    min_relevance: float | None = None,
+) -> dict:
+    max_items = limit or config.MAX_RELATED_PAPERS
+    queries = build_queries(title, keywords, abstract, methodology=methodology, problem=problem, algorithms=algorithms)
+    if not queries:
+        raise ScholarlyError("Could not build valid search queries. Add a clear manuscript title, abstract, or keywords first.")
+
+    logger.info("Running scholarly retrieval with %d queries: %s", len(queries), queries)
     collected: list[dict] = []
     source_status: dict[str, str] = {}
     oa_errors = 0
 
     # 1. OpenAlex (primary)
+    oa_count = 0
     for q in queries:
         try:
             res = search_works(q, 18)
             for w in res:
                 w["matched_query"] = q
             collected.extend(res)
-            source_status["OpenAlex"] = f"ok ({sum(1 for x in collected if x.get('source') == 'OpenAlex')})"
+            oa_count += len(res)
+            source_status["OpenAlex"] = f"ok ({oa_count})"
         except ScholarlyError as e:
             oa_errors += 1
             source_status["OpenAlex"] = f"error: {e}"
@@ -389,23 +712,25 @@ def related_for(title, keywords, abstract, limit=30):
     if oa_errors == len(queries) and not collected:
         raise ScholarlyError("All scholarly search sources failed. Check your internet connection and retry.")
 
-    works = _dedupe_works(collected, exclude_title=title or "")
+    deduped = _dedupe_works(collected, exclude_title=title or "")
+    relevant_works, diagnostics = score_and_filter_works(
+        deduped,
+        title=title,
+        keywords=keywords,
+        abstract=abstract,
+        methodology=methodology,
+        problem=problem,
+        algorithms=algorithms,
+        min_relevance=min_relevance,
+    )
+    diagnostics["total_retrieved"] = len(collected)
 
-    mine = set(re.findall(r"[a-z]{4,}", " ".join([title or "", " ".join(keywords or []), abstract or ""]).lower()))
-    for w in works:
-        theirs = set(re.findall(r"[a-z]{4,}", ((w.get("title") or "") + " " + (w.get("abstract") or "")).lower()))
-        shared = sorted(mine & theirs, key=len, reverse=True)[:6]
-        w["why"] = ("Shares terms: " + ", ".join(shared)) if shared else f"Returned by {', '.join(w.get('sources') or ['OpenAlex'])} query."
-        w["_score"] = len(mine & theirs) / max(1, len(mine))
-    works.sort(key=lambda w: -w["_score"])
-    for w in works:
-        w.pop("_score", None)
-
-    sources_used = sorted({s for w in works for s in (w.get("sources") or [w.get("source", "OpenAlex")])}) or ["OpenAlex"]
+    sources_used = sorted({s for w in relevant_works for s in (w.get("sources") or [w.get("source", "OpenAlex")])}) or ["OpenAlex"]
     return {
         "queries": queries,
-        "works": works[:limit],
+        "works": relevant_works[:max_items],
         "source": ", ".join(sources_used),
         "source_status": source_status,
+        "retrieval_diagnostics": diagnostics,
         "fetched_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     }

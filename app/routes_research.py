@@ -21,9 +21,25 @@ def _wrap(fn, *a, **k):
 
 def load_related(db, p, refresh=False):
     v = p.versions[-1]
-    if v.related and not refresh:
-        return v.related
-    v.related = _wrap(scholarly.related_for, p.title, p.keywords, p.abstract)
+    cached = v.related
+    if cached and not refresh:
+        # Auto-invalidate legacy unfiltered caches or caches missing per-paper decisions
+        diag = cached.get("retrieval_diagnostics") or {}
+        if "decisions" in diag and cached.get("queries") != ["ANONYMOUS"]:
+            return cached
+    if v.status == "Failed":
+        raise HTTPException(422, f"Manuscript text extraction failed: {v.error or 'Please upload a readable PDF or DOCX.'}")
+    secs = v.sections or {}
+    struct = (v.meta or {}).get("structured") or {}
+    v.related = _wrap(
+        scholarly.related_for,
+        p.title,
+        p.keywords,
+        p.abstract,
+        methodology=secs.get("method", "")[:1500] or struct.get("methodology_summary", ""),
+        problem=struct.get("research_problem", ""),
+        algorithms=struct.get("algorithms_models") or [],
+    )
     db.commit()
     return v.related
 
@@ -58,8 +74,14 @@ def candidate_gaps(p, rel, db: Session | None = None):
     works = rel.get("works") or []
     sim = embeddings.compute_multiaspect_similarity(p, works, db=db)
     data = gap_engine.detect_gaps(p, works, similarity=sim)
+    v = p.versions[-1]
+    meta = v.meta or {}
     data["queries"] = rel.get("queries") or []
     data["source_status"] = rel.get("source_status") or {}
+    data["retrieval_diagnostics"] = rel.get("retrieval_diagnostics") or data.get("filter_diagnostics") or {}
+    data["title_source"] = meta.get("title_source", "unknown")
+    data["field_status"] = meta.get("field_status") or {}
+    data["extraction_warnings"] = meta.get("warnings") or []
     return data
 
 

@@ -285,7 +285,7 @@ async function renderLiterature(p, pane) {
     pane.innerHTML = `
       <div class="row-between mb-4">
         <div>
-          <p class="label muted">OpenAlex · ${fmtRelative(rel.fetched_at)}</p>
+          <p class="label muted">OpenAlex · ${fmtRelative(rel.fetched_at)}${rel.retrieval_diagnostics ? ` · ${rel.retrieval_diagnostics.rejected_count ?? 0} irrelevant filtered out` : ""}</p>
           <h2 style="font-size:28px;text-transform:uppercase;margin-top:4px">Related Papers (${works.length})</h2>
         </div>
         <button class="pill sm" id="refreshRel" type="button">Refresh search</button>
@@ -349,7 +349,10 @@ async function renderLiterature(p, pane) {
                   <td class="mono xs">${w.year ?? "n.d."}</td>
                   <td class="xs">${esc(w.venue || "Unavailable")}</td>
                   <td class="num mono xs">${w.cited_by ?? 0}</td>
-                  <td class="xs muted">${esc(w.why || "Query match")}</td>
+                  <td class="xs muted">
+                    ${w.relevance_score != null ? `<div class="mb-2">${chip(`Score ${Number(w.relevance_score).toFixed(2)}`, w.relevance_score >= 0.35 ? "ok" : "info")}</div>` : ""}
+                    <div>${esc(w.inclusion_reason || w.why || "Query match")}</div>
+                  </td>
                 </tr>
               `).join("")}
             </tbody>
@@ -375,38 +378,188 @@ async function renderLiterature(p, pane) {
 }
 
 /* ---------- 3. Research Gaps */
+function _confTone(conf) {
+  if (conf === "high") return "ok";
+  if (conf === "medium") return "info";
+  return "cau";
+}
+
 async function renderGaps(p, pane) {
-  pane.innerHTML = loadingBox("Computing candidate research gaps…");
+  if (p.latest?.status === "Failed") {
+    pane.innerHTML = noticeBox(
+      `PDF/DOCX extraction failed (${esc(p.latest.error || "unreadable manuscript")}). Upload a readable manuscript or edit the title and abstract before running Research Gaps.`,
+      "high",
+      "PDF extraction failed:"
+    );
+    return;
+  }
+
+  pane.innerHTML = loadingBox("Evaluating relevant literature & candidate research gaps…");
   try {
     const g = await api(`/papers/${p.id}/gaps`);
-    pane.innerHTML = `
-      ${noticeBox(`${esc(g.limits)} <strong>Candidate gaps are lexical heuristics, not verified research gaps.</strong>`, "cau", "Limitations:")}
+    const diag = g.retrieval_diagnostics || g.filter_diagnostics || {};
+    const rejectedCount = diag.rejected_count ?? 0;
+    const manualReviewCount = diag.manual_review_count ?? 0;
+    const totalRetrieved = diag.total_retrieved ?? diag.total_candidates_after_dedupe ?? ((g.n_relevant ?? 0) + rejectedCount);
+    const gaps = g.structured_gaps?.length ? g.structured_gaps : [];
+    const fs = g.field_status || {};
+    const fsEntries = Object.entries(fs);
+    const fsTone = (st) => (st === "extracted" ? "ok" : st === "inferred" ? "cau" : "high");
 
-      <div class="row-between mb-4">
-        <div>
-          <p class="label muted">${g.n_retrieved} OpenAlex papers compared</p>
-          <h2 style="font-size:28px;text-transform:uppercase;margin-top:4px">Candidate Research Gaps</h2>
-        </div>
+    const dp = g.domain_profile || {};
+    const domainTags = (dp.domain_keyphrases || []).slice(0, 6);
+    const fieldStatusHtml = (fsEntries.length || domainTags.length) ? `
+      <div class="panel compact mb-4">
+        ${fsEntries.length ? `
+          <p class="label muted mb-2">Manuscript extraction status</p>
+          <div class="tags mb-3">
+            ${fsEntries.map(([k, v]) => `${chip(`${esc(k)}: ${esc(v)}`, fsTone(v))}`).join(" ")}
+          </div>
+        ` : ""}
+        ${domainTags.length ? `
+          <p class="label muted mb-2">Identified research domain &amp; scope</p>
+          <div class="tags">
+            ${domainTags.map((t) => `<span class="tag mono">${esc(t)}</span>`).join("")}
+          </div>
+        ` : ""}
       </div>
+    ` : "";
 
-      ${g.candidate_gaps?.length ? `
+    const extractionNotice = g.extraction_status === "failed"
+      ? noticeBox("Title and abstract extraction failed for this manuscript. Update the paper metadata in Overview so literature queries reflect your actual research.", "high", "PDF Extraction Issue:")
+      : g.extraction_status === "partial"
+        ? noticeBox(`Partial extraction: ${(g.extraction_warnings || []).length ? esc(g.extraction_warnings.join(" ")) : "Some manuscript metadata was incomplete or inferred."}`, "cau", "Partial Extraction:")
+        : "";
+
+    const refreshBtnHtml = `<button class="pill sm" id="refreshGaps" type="button">Refresh analysis</button>`;
+
+    const queryPanel = (g.queries || []).length ? `
+      <div class="panel compact mb-4">
+        <div class="row-between mb-2">
+          <p class="label muted">Normalized search queries &amp; retrieval diagnostics</p>
+          <span class="xs muted mono">Retrieved ${totalRetrieved} · Accepted ${g.n_relevant ?? g.n_retrieved ?? 0} · Rejected ${rejectedCount} · Manual review ${manualReviewCount}</span>
+        </div>
+        <div class="tags">${(g.queries || []).map((q) => `<span class="tag blue mono">${esc(q)}</span>`).join("")}</div>
+        ${(diag.decisions || []).length ? `
+          <details class="mt-3">
+            <summary class="xs muted" style="cursor:pointer">View per-paper relevance decisions (${diag.decisions.length})</summary>
+            <div class="tablewrap mt-2">
+              <table class="rp-data-table">
+                <thead>
+                  <tr><th>Paper</th><th class="num">Score</th><th>Decision</th><th>Reason</th></tr>
+                </thead>
+                <tbody>
+                  ${diag.decisions.slice(0, 25).map((d) => `
+                    <tr>
+                      <td class="xs">${d.url ? `<a href="${esc(d.url)}" target="_blank" rel="noopener">${esc(d.title)}</a>` : esc(d.title)}</td>
+                      <td class="num mono xs">${Number(d.relevance_score ?? 0).toFixed(2)}</td>
+                      <td>${chip(esc(d.decision), d.decision === "accepted" ? "ok" : d.decision === "manual_review" ? "cau" : "high")}</td>
+                      <td class="xs muted">${esc(d.reason || "")}</td>
+                    </tr>
+                  `).join("")}
+                </tbody>
+              </table>
+            </div>
+          </details>
+        ` : ""}
+      </div>
+    ` : "";
+
+    let bodyHtml = "";
+    if (g.status === "no_relevant_papers") {
+      bodyHtml = `
+        ${noticeBox(esc(g.status_message || "No sufficiently relevant papers were found after relevance filtering."), "cau", "No Relevant Literature:")}
+        ${emptyBox({
+          title: "No relevant papers found",
+          message: "Irrelevant search results were filtered out so unrelated topics are not shown as research gaps. Confirm your title, abstract, and keywords, then refresh.",
+        })}
+      `;
+    } else if (g.status === "insufficient_evidence") {
+      bodyHtml = `
+        ${noticeBox(esc(g.status_message || "Insufficient relevant literature to derive cross-study research gaps."), "cau", "Insufficient Evidence:")}
+        ${emptyBox({
+          title: "Insufficient relevant literature",
+          message: "At least two domain-relevant papers are needed before candidate research gaps can be proposed.",
+        })}
+      `;
+    } else if (gaps.length) {
+      bodyHtml = `
         <div class="hgrid c2 mb-6">
-          ${g.candidate_gaps.map((gap) => `
+          ${gaps.map((gap) => `
             <div class="hcell">
               <div class="row-between mb-2">
-                <span class="label muted">Candidate gap</span>
-                ${chip(`${gap.n_papers} papers`, "info")}
+                <span class="label muted">${esc(gap.category_label || gap.gap_type || "Candidate Gap")}</span>
+                ${chip(`${esc(gap.confidence || "low")} confidence`, _confTone(gap.confidence))}
               </div>
-              <h3 style="font-size:20px;font-weight:700;margin-bottom:8px">${esc(gap.topic)}</h3>
-              <p class="small muted mb-4">${esc(gap.statement)}</p>
-              <div class="xs muted label mb-2">Supporting references</div>
-              ${(gap.evidence || []).map((ev) => `
-                <div class="ev-quote"><a href="${esc(ev.url)}" target="_blank" rel="noopener">${esc(ev.title)}</a> <span class="mono xs muted">(${ev.year ?? "n.d."})</span></div>
+              <h3 style="font-size:20px;font-weight:700;margin-bottom:8px">${esc(gap.gap_title)}</h3>
+              <p class="small mb-2">${esc(gap.explanation)}</p>
+              ${gap.why_relevant ? `<p class="xs muted mb-2"><strong>Why it matters:</strong> ${esc(gap.why_relevant)}</p>` : ""}
+              ${(gap.future_direction || gap.research_opportunity) ? `<p class="xs mb-4"><strong>Suggested direction:</strong> ${esc(gap.future_direction || gap.research_opportunity)}</p>` : ""}
+              ${(gap.evidence_passages || []).length ? `
+                <div class="xs muted label mb-2">Literature evidence</div>
+                ${(gap.evidence_passages || []).slice(0, 3).map((pas) => `<div class="ev-quote">${esc(pas)}</div>`).join("")}
+              ` : ""}
+              <div class="xs muted label mt-4 mb-2">Supporting papers</div>
+              ${(gap.supporting_papers || []).map((ev) => `
+                <div class="ev-quote">
+                  <a href="${esc(ev.url)}" target="_blank" rel="noopener">${esc(ev.title)}</a>
+                  <span class="mono xs muted">(${ev.year ?? "n.d."}${ev.relevance_score != null ? ` · rel ${Number(ev.relevance_score).toFixed(2)}` : ""})</span>
+                </div>
               `).join("")}
             </div>
           `).join("")}
         </div>
-      ` : emptyBox({ title: "No candidate gaps found", message: "No recurring topic among retrieved papers was absent from your manuscript text." })}
+      `;
+    } else {
+      bodyHtml = emptyBox({
+        title: "No candidate gaps found",
+        message: "No strong underexplored theme or recurring limitation was detected across the relevant papers.",
+      });
+    }
+
+    const relTable = (g.relevant_papers || []).length ? `
+      <p class="label muted mt-8">Evidence Base</p>
+      <h2 style="font-size:28px;text-transform:uppercase;margin:4px 0 16px">Relevant Literature Used (${g.relevant_papers.length})</h2>
+      <div class="tablewrap mb-6">
+        <table class="rp-data-table">
+          <thead>
+            <tr>
+              <th>Paper</th>
+              <th>Year</th>
+              <th class="num">Relevance</th>
+              <th>Reason for Inclusion</th>
+            </tr>
+          </thead>
+          <tbody>
+            ${g.relevant_papers.map((rp) => `
+              <tr>
+                <td><a href="${esc(rp.url)}" target="_blank" rel="noopener"><strong>${esc(rp.title)}</strong> ↗</a></td>
+                <td class="mono xs">${rp.year ?? "n.d."}</td>
+                <td class="num mono xs">${rp.relevance_score != null ? Number(rp.relevance_score).toFixed(2) : "—"}</td>
+                <td class="xs muted">${esc(rp.inclusion_reason || "Domain match")}</td>
+              </tr>
+            `).join("")}
+          </tbody>
+        </table>
+      </div>
+    ` : "";
+
+    pane.innerHTML = `
+      ${noticeBox(`${esc(g.limits)} <strong>Candidate gaps are literature-based suggestions, not proof of originality.</strong>`, "cau", "Important Notice:")}
+      ${extractionNotice}
+      ${fieldStatusHtml}
+
+      <div class="row-between mb-4">
+        <div>
+          <p class="label muted">${g.n_relevant ?? g.n_retrieved ?? 0} relevant papers compared (${rejectedCount} unrelated filtered out)</p>
+          <h2 style="font-size:28px;text-transform:uppercase;margin-top:4px">Candidate Research Gaps</h2>
+        </div>
+        ${refreshBtnHtml}
+      </div>
+
+      ${queryPanel}
+      ${bodyHtml}
+      ${relTable}
 
       <p class="label muted mt-8">Prior Work Overlap</p>
       <h2 style="font-size:28px;text-transform:uppercase;margin:4px 0 16px">Closest Papers by Wording</h2>
@@ -435,11 +588,22 @@ async function renderGaps(p, pane) {
             </tbody>
           </table>
         </div>
-      ` : `<p class="small muted">No retrieved paper exceeded the 20% lexical overlap threshold.</p>`}
+      ` : `<p class="small muted">No relevant paper exceeded the 20% lexical overlap threshold.</p>`}
     `;
+
+    pane.querySelector("#refreshGaps")?.addEventListener("click", async (e) => {
+      try {
+        await withBusy(e.currentTarget, "Refreshing…", () => api(`/papers/${p.id}/related?refresh=true`));
+        renderGaps(p, pane);
+      } catch (err) { toast(err.message, "error"); }
+    });
     animateView(pane);
   } catch (err) {
-    pane.innerHTML = noticeBox(esc(err.message), "high", "Failed to load gaps.");
+    pane.innerHTML = `
+      ${noticeBox(esc(err.message), "high", "Failed to load research gaps.")}
+      <div class="mt-4"><button class="pill sm" id="retryGaps" type="button">Retry</button></div>
+    `;
+    pane.querySelector("#retryGaps")?.addEventListener("click", () => renderGaps(p, pane));
   }
 }
 

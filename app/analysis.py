@@ -189,7 +189,11 @@ def _build_structured(ctx: dict) -> StructuredUnderstanding:
         research_questions=list(structured.get("research_questions") or []),
         dataset_info=structured.get("dataset_info", ""),
         experimental_setup=structured.get("experimental_setup", ""),
+        evaluation_metrics=list(structured.get("evaluation_metrics") or []),
+        results_summary=structured.get("results_summary", ""),
         limitations_summary=structured.get("limitations_summary", ""),
+        future_work=structured.get("future_work", ""),
+        domain_profile=dict(structured.get("domain_profile") or {}),
         detected_sections=detected,
         missing_sections=missing,
         section_pages={k: int(v) for k, v in (meta.get("section_pages") or {}).items() if v},
@@ -564,10 +568,16 @@ def _prepare_llm_prompt(ctx: dict, related: list | None = None) -> str:
 
     rel_summary = ""
     if related:
-        rel_lines = [f"- {w.get('title')} ({w.get('year') or 'n.d.'})" for w in related[:6]]
-        rel_summary = "\n\nRetrieved related papers (OpenAlex):\n" + "\n".join(rel_lines)
+        rel_lines = []
+        for w in related[:6]:
+            doi_s = f" | DOI: {w.get('doi')}" if w.get("doi") else ""
+            abs_s = f" — {(w.get('abstract') or '')[:180]}" if w.get("abstract") else ""
+            rel_lines.append(f"- {w.get('title')} ({w.get('year') or 'n.d.'}{doi_s}){abs_s}")
+        rel_summary = "\n\nVerified retrieved related papers:\n" + "\n".join(rel_lines)
 
     return (
+        "INSTRUCTIONS: Ground every finding in the manuscript text or verified retrieved papers below. "
+        "Never invent DOIs, citations, datasets, or experimental results.\n\n"
         f"TITLE: {title}\n"
         f"KEYWORDS: {keywords or 'none listed'}\n"
         f"ABSTRACT: {abstract or 'not detected'}\n"
@@ -576,7 +586,27 @@ def _prepare_llm_prompt(ctx: dict, related: list | None = None) -> str:
     )
 
 
-def _apply_llm_overlay(base: AnalysisReport, raw_json: dict, ctx: dict, provider: str, model: str) -> AnalysisReport:
+def _find_unverified_dois(texts: list[str], full_text: str, refs: list[dict], related: list | None) -> list[str]:
+    known = set(re.findall(r"10\.\d{4,9}/[^\s,;)\]]+", full_text.lower()))
+    for r in refs or []:
+        if isinstance(r, dict) and r.get("doi"):
+            known.add(str(r["doi"]).lower().rstrip("."))
+    for w in related or []:
+        if isinstance(w, dict) and w.get("doi"):
+            d = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", str(w["doi"]).lower()).rstrip(".")
+            known.add(d)
+    bad = []
+    for t in texts:
+        for m in re.findall(r"10\.\d{4,9}/[^\s,;)\]]+", (t or "").lower()):
+            clean = m.rstrip(".")
+            if clean not in known and clean not in bad:
+                bad.append(clean)
+    return bad
+
+
+def _apply_llm_overlay(
+    base: AnalysisReport, raw_json: dict, ctx: dict, provider: str, model: str, related: list | None = None
+) -> AnalysisReport:
     full_text = ctx.get("text") or ""
     pages = (ctx.get("meta") or {}).get("pages_data") or []
     dim_by_key = {d.get("key"): d for d in (raw_json.get("dimensions") or []) if isinstance(d, dict)}
@@ -676,6 +706,13 @@ def _apply_llm_overlay(base: AnalysisReport, raw_json: dict, ctx: dict, provider
     overall = round(num / den) if den else base.overall
     coverage = round(100 * den / total_w) if total_w else base.coverage
     band = None if overall is None else ("Strong" if overall >= 75 else "Developing" if overall >= 50 else "Needs work")
+
+    llm_texts = [d.explanation for d in new_dims] + [w_ for d in new_dims for w_ in d.weaknesses] + [r_ for d in new_dims for r_ in d.recommendations]
+    unverified_dois = _find_unverified_dois(llm_texts, full_text, ctx.get("references") or [], related)
+    note = f"Evaluated with {provider} ({model}); quotations verified against manuscript text."
+    if unverified_dois:
+        note += f" Warning: unverified DOI citation(s) flagged ({', '.join(unverified_dois[:3])})."
+
     return base.model_copy(
         update={
             "overall": overall,
@@ -687,7 +724,7 @@ def _apply_llm_overlay(base: AnalysisReport, raw_json: dict, ctx: dict, provider
             "llm_provider": provider,
             "llm_model": model,
             "llm_status": "used",
-            "llm_note": f"Evaluated with {provider} ({model}); quotations verified against manuscript text.",
+            "llm_note": note,
         }
     )
 
@@ -713,7 +750,7 @@ def run(
 
     try:
         raw_json, used_prov, used_model = llm.complete_json(LLM_SYSTEM_PROMPT, _prepare_llm_prompt(ctx, related))
-        report = _apply_llm_overlay(base, raw_json, ctx, used_prov, used_model)
+        report = _apply_llm_overlay(base, raw_json, ctx, used_prov, used_model, related=related)
         # Re-validate complete schema
         return AnalysisReport.model_validate(report.model_dump()).model_dump()
     except Exception as e:
@@ -809,15 +846,33 @@ def reviewer_questions(report: dict) -> list[dict]:
         "rel_sec": "Where is the positioning against related work?",
     }
     out = []
+    seen_q: set[str] = set()
     for cat in report.get("categories", []):
         for c in cat.get("checks", []):
             if c.get("passed") is False and c.get("id") in templates:
+                q_txt = templates[c["id"]]
+                seen_q.add(q_txt)
                 out.append(
                     {
                         "section": c.get("section") or "general",
-                        "question": templates[c["id"]],
+                        "question": q_txt,
                         "basis": c["label"],
                         "category": cat["label"],
                     }
                 )
+
+    # Manuscript-grounded questions derived from extracted structured understanding
+    su = report.get("structured_understanding") or {}
+    if su.get("dataset_info"):
+        q = f"How representative is the data described ({su['dataset_info'][:90]}…) of real-world deployment conditions, and could selection bias affect the conclusions?"
+        if q not in seen_q:
+            out.append({"section": "method", "question": q, "basis": "Extracted dataset/corpus description", "category": "Methodology"})
+    if su.get("limitations_summary"):
+        q = "Given the limitations acknowledged in the manuscript, which threat to validity most strongly constrains the main findings?"
+        if q not in seen_q:
+            out.append({"section": "discussion", "question": q, "basis": "Manuscript limitations section", "category": "Limitations & Reproducibility"})
+    if su.get("evaluation_metrics"):
+        q = f"Why are {', '.join(su['evaluation_metrics'][:4])} sufficient to capture failure modes and practical tradeoffs in this domain?"
+        if q not in seen_q:
+            out.append({"section": "results", "question": q, "basis": "Reported evaluation metrics", "category": "Experiments & Results"})
     return out

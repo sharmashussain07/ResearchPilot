@@ -30,7 +30,7 @@ UPLOAD_DIR = DATA_DIR / "uploads"
 DATA_DIR.mkdir(exist_ok=True)
 UPLOAD_DIR.mkdir(exist_ok=True)
 
-SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me")
+SECRET_KEY = os.getenv("SECRET_KEY", "dev-secret-change-me-in-production-32b")
 DATABASE_URL = os.getenv("DATABASE_URL", f"sqlite:///{DATA_DIR / 'app.db'}")
 OPENALEX_MAILTO = os.getenv("OPENALEX_MAILTO", "")
 SEMANTIC_SCHOLAR_API_KEY = os.getenv("SEMANTIC_SCHOLAR_API_KEY", "")
@@ -82,3 +82,9 @@ SUITABILITY_WEIGHTS = {
 }
 AVAILABILITY_FRESHNESS_HOURS = 24
 ANALYSIS_VERSION = "ai-2.0"
+
+# Literature retrieval & relevance filtering thresholds (configurable via env)
+MIN_PAPER_RELEVANCE_SCORE = float(os.getenv("MIN_PAPER_RELEVANCE_SCORE", "0.15"))
+MIN_RELEVANT_PAPERS_FOR_GAPS = int(os.getenv("MIN_RELEVANT_PAPERS_FOR_GAPS", "2"))
+MAX_RELATED_PAPERS = int(os.getenv("MAX_RELATED_PAPERS", "30"))
+SCHOLARLY_CACHE_TTL = int(os.getenv("SCHOLARLY_CACHE_TTL", "3600"))
