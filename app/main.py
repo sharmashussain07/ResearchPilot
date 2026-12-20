@@ -34,9 +34,11 @@ class SecurityHeadersMiddleware(BaseHTTPMiddleware):
     async def dispatch(self, request, call_next):
         response = await call_next(request)
         response.headers["Content-Security-Policy"] = (
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+            "default-src 'self'; script-src 'self'; "
+            "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; "
             "img-src 'self' data: https:; connect-src 'self'; "
-            "font-src 'self'; object-src 'none'; frame-ancestors 'none'; "
+            "font-src 'self' https://fonts.gstatic.com; "
+            "object-src 'none'; frame-ancestors 'none'; "
             "base-uri 'self'; form-action 'self'"
         )
         response.headers["X-Content-Type-Options"] = "nosniff"

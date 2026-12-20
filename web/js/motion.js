@@ -124,6 +124,14 @@ class MotionController {
     });
   }
 
+  measureHeader() {
+    if (!this.root || typeof document === "undefined") return;
+    const header = document.getElementById("topbar");
+    if (header && header.offsetHeight) {
+      this.root.style.setProperty("--header-h", `${header.offsetHeight}px`);
+    }
+  }
+
   measurePipeline(scope = document) {
     const pipe = scope.querySelector(".pipe");
     if (!pipe) return;
@@ -251,12 +259,14 @@ class MotionController {
       window.addEventListener(
         "resize",
         () => {
+          this.measureHeader();
           this.measurePipeline(document);
           this.requestSync();
         },
         { passive: true }
       );
     }
+    this.measureHeader();
 
     if (this.allowsMotion() && "IntersectionObserver" in window && !this.observer) {
       this.observer = new IntersectionObserver(
@@ -271,7 +281,19 @@ class MotionController {
       );
     }
 
-    this.prepareHeadings(document.querySelector("footer") || document);
+    const footer = document.querySelector("footer");
+    this.prepareHeadings(footer || document);
+    if (footer && this.allowsMotion()) {
+      const footNote = footer.querySelector(".foot-row > .small");
+      if (footNote) footNote.classList.add("rv");
+      footer.querySelectorAll(".foot-links a").forEach((a, idx) => {
+        a.classList.add("rv");
+        a.style.setProperty("--i", String(Math.min(idx, 6)));
+      });
+      if (this.observer) {
+        footer.querySelectorAll(".rv, .lines").forEach((el) => this.observer.observe(el));
+      }
+    }
     this.syncScroll();
   }
 
@@ -387,10 +409,17 @@ class MotionController {
 
     this.prepareHeadings(scope);
 
+    const nav = document.getElementById("mainNav");
+    if (nav) {
+      nav.querySelectorAll(":scope > a, :scope > .nav-acct > a").forEach((link, idx) => {
+        link.style.setProperty("--i", String(Math.min(idx, 7)));
+      });
+    }
+
     const blockSelectors = [
       ".hero .label",
       ".hero .lead",
-      ".hero .cta",
+      ".hero .cta > *",
       ".hero-card",
       ".sec-head .label",
       ".sec-head > p",
@@ -419,6 +448,13 @@ class MotionController {
     scope.querySelectorAll(blockSelectors.join(",")).forEach((el) => {
       if (!el.closest(".modal-dialog")) el.classList.add("rv");
     });
+
+    scope.querySelectorAll(".hero .label").forEach((el) => el.style.setProperty("--i", "0"));
+    scope.querySelectorAll(".hero .lead").forEach((el) => el.style.setProperty("--i", "1"));
+    scope.querySelectorAll(".hero .cta > *").forEach((el, idx) => {
+      el.style.setProperty("--i", String(Math.min(idx + 2, 5)));
+    });
+    scope.querySelectorAll(".hero-card").forEach((el) => el.style.setProperty("--i", "3"));
 
     scope.querySelectorAll(".two > .panel, .stack > .panel").forEach((panel, idx) => {
       panel.style.setProperty("--i", String(Math.min(idx % 4, 3)));

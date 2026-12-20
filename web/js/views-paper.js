@@ -222,7 +222,7 @@ function renderReport(p, pane, reload) {
             <div class="more-title">Analysis History &amp; Version Comparison</div>
             <div class="more-meta">${runs.length} saved report${runs.length === 1 ? "" : "s"}</div>
           </div>
-          ${runs.length >= 2 ? `<button class="pill sm" id="cmpLatestBtn" type="button" onclick="event.preventDefault()">Compare latest 2</button>` : `<span></span>`}
+          ${runs.length >= 2 ? `<button class="pill sm" id="cmpLatestBtn" type="button">Compare latest 2</button>` : `<span></span>`}
           <span class="more-arrow" aria-hidden="true">&#9656;</span>
         </summary>
         <div class="more-body">
@@ -770,7 +770,7 @@ function renderDetails(p, pane, reload) {
             <div class="more-title">Analysis History &amp; Version Comparison</div>
             <div class="more-meta">${runs.length} saved report${runs.length === 1 ? "" : "s"}</div>
           </div>
-          ${runs.length >= 2 ? `<button class="pill sm" id="cmpLatestBtn" type="button" onclick="event.preventDefault()">Compare latest 2</button>` : `<span></span>`}
+          ${runs.length >= 2 ? `<button class="pill sm" id="cmpLatestBtn" type="button">Compare latest 2</button>` : `<span></span>`}
           <span class="more-arrow" aria-hidden="true">&#9656;</span>
         </summary>
         <div class="more-body">

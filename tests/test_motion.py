@@ -98,7 +98,11 @@ def test_mbar_and_csp_allow_venue_progress_bars():
     resp = client.get("/")
     assert resp.status_code == 200
     csp = resp.headers.get("content-security-policy", "")
-    assert "style-src 'self' 'unsafe-inline'" in csp
+    assert "script-src 'self';" in csp
+    assert "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com" in csp
+    assert "font-src 'self' https://fonts.gstatic.com" in csp
+    assert "<script>" not in resp.text
+    assert "/js/motion-init.js" in resp.text
 
     comp_url = (WEB_JS / "components.js").as_uri()
     motion_url = (WEB_JS / "motion.js").as_uri()

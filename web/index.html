@@ -13,13 +13,7 @@
   <link rel="stylesheet" href="/css/tokens.css?v=20261219b">
   <link rel="stylesheet" href="/css/components.css?v=20261219b">
   <link rel="stylesheet" href="/css/style.css?v=20261219b">
-  <script>
-    /* Progressive enhancement: enable scroll motion only when allowed; fall back to static if motion.js fails */
-    if (!matchMedia("(prefers-reduced-motion: reduce)").matches && "IntersectionObserver" in window) {
-      document.documentElement.classList.add("motion");
-      setTimeout(function () { if (!window.__motionReady) document.documentElement.classList.remove("motion"); }, 2500);
-    }
-  </script>
+  <script src="/js/motion-init.js?v=20261219b"></script>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' fill='%23e7e5df'/%3E%3Cpath d='M8 5h11l5 5v17H8z' fill='none' stroke='%231b1c1f' stroke-width='2'/%3E%3Cpath d='M19 5v5h5M11.5 15h9M11.5 19.5h6' stroke='%231b1c1f' stroke-width='2' stroke-linecap='square'/%3E%3C/svg%3E">
 </head>
 <body>
