@@ -116,8 +116,7 @@ def detect_gaps(paper, works: list[dict], similarity: dict | None = None) -> dic
     )
 
     base_limits = (
-        "Candidate research gaps are literature-based heuristic suggestions derived from retrieved titles, "
-        "topics, and abstracts. They are NOT verified research gaps and do NOT prove originality."
+        "Potential research gaps are identified from available academic literature and require independent validation."
     )
 
     if len(relevant_works) == 0:

@@ -11,6 +11,7 @@ Security & Integrity:
 """
 from __future__ import annotations
 
+import re
 from typing import Literal
 from pydantic import BaseModel, Field
 from sqlalchemy import select
@@ -322,4 +323,492 @@ def evaluate_pattern_evidence(
         "credit": 0.0,
         "evidence": [],
         "contradiction": None,
+    }
+
+
+# ── Context-Aware NLI Evidence Retrieval & Aggregation ──────────────────────
+
+_FUTURE_WORK_MARKER_RE = re.compile(
+    r"\b(?:future\s+(?:work|research|studies|study|experiments)|"
+    r"will\s+be\s+(?:investigated|explored|evaluated|conducted|performed)|"
+    r"remains?\s+to\s+be|should\s+(?:include|be\s+conducted|be\s+explored)|"
+    r"(?:are|is)\s+(?:required|needed)\b|plan\s+to|left\s+for\s+future)\b",
+    re.I,
+)
+
+_PRIOR_WORK_MARKER_RE = re.compile(
+    r"\b(?:previous\s+(?:work|studies|research|authors|researchers)|prior\s+(?:work|studies|research|authors|researchers)|"
+    r"other\s+(?:researchers|authors|studies)|existing\s+(?:methods|studies|work)|"
+    r"et\s+al\.?)\b",
+    re.I,
+)
+
+_CURRENT_STUDY_MARKER_RE = re.compile(
+    r"\b(?:we\s+(?:conducted|performed|evaluated|tested|trained|used|measured|computed|found|observed|propose|present|introduce)|"
+    r"our\s+(?:method|model|approach|experiments?|results?|analysis|evaluation|study|framework)|"
+    r"this\s+(?:study|paper|work)\s+(?:performs?|conducts?|evaluates?|investigates?|presents?|introduces?)|"
+    r"the\s+authors\s+(?:conducted|performed|evaluated|reported))\b",
+    re.I,
+)
+
+_NEGATIVE_OUTCOME_RE = re.compile(
+    r"\b(?:did\s+not\s+(?:outperform|improve|show\s+a?\s*significant)|"
+    r"failed\s+to\s+(?:outperform|improve)|"
+    r"no\s+statistically\s+significant\s+(?:difference|improvement|effect)|"
+    r"underperformed\s+(?:the\s+)?baseline|not\s+statistically\s+significant)\b",
+    re.I,
+)
+
+_NEGATION_OR_OMISSION_RE = re.compile(
+    r"\b(?:not|no|never|neither|nor|none|without|lack(?:s|ing|ed)?|omit(?:s|ted|ting)?|"
+    r"skip(?:s|ped|ping)?|exclud(?:e|ed|es|ing)|absent|missing|unreported|unavailable)\b",
+    re.I,
+)
+
+_STOPWORDS = frozenset({
+    "the", "a", "an", "and", "or", "of", "in", "to", "for", "with", "on", "by",
+    "is", "are", "was", "were", "be", "been", "this", "that", "study", "paper",
+    "current", "manuscript", "research", "authors", "performed", "conducted",
+})
+
+
+def _locate_section_and_page(
+    sentence: str,
+    sections: dict | None = None,
+    pages: list[dict] | None = None,
+) -> tuple[str | None, int | None]:
+    """Find the best matching section name and page number for a sentence."""
+    snippet = sentence[:80].lower()
+    sec_name: str | None = None
+    if sections and snippet:
+        for k, v in sections.items():
+            if v and snippet in str(v).lower():
+                sec_name = str(k)
+                break
+    page_num: int | None = None
+    if pages and snippet:
+        for p in pages:
+            ptext = str(p.get("text") or "").lower()
+            if ptext and snippet in ptext:
+                try:
+                    page_num = int(p.get("page"))
+                except (TypeError, ValueError):
+                    page_num = None
+                break
+    return sec_name, page_num
+
+
+def retrieve_candidate_passages(
+    text: str,
+    pattern: str | None = None,
+    *,
+    hypothesis: str | None = None,
+    sections: dict | None = None,
+    pages: list[dict] | None = None,
+    max_passages: int = 4,
+) -> list[dict]:
+    """Retrieve top relevant manuscript passages with surrounding sentence context."""
+    sentences = split_sentences_for_validation(text)
+    if not sentences:
+        return []
+
+    compiled = re.compile(pattern, re.I) if pattern else None
+    hyp_tokens = {
+        w for w in re.findall(r"[a-z0-9]{3,}", (hypothesis or "").lower())
+        if w not in _STOPWORDS
+    }
+
+    scored: list[tuple[float, int]] = []
+    for idx, sent in enumerate(sentences):
+        score = 0.0
+        if compiled and compiled.search(sent):
+            score += 3.0
+        if hyp_tokens:
+            sent_tokens = set(re.findall(r"[a-z0-9]{3,}", sent.lower()))
+            overlap = len(hyp_tokens & sent_tokens)
+            if overlap:
+                score += overlap / max(1, len(hyp_tokens)) * 2.0
+        if score > 0.0:
+            scored.append((score, idx))
+
+    if not scored:
+        return []
+
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    selected_indices: list[int] = []
+    covered: set[int] = set()
+    for score, idx in scored:
+        if idx in covered:
+            continue
+        selected_indices.append(idx)
+        covered.update({idx - 1, idx, idx + 1})
+        if len(selected_indices) >= max_passages:
+            break
+
+    passages: list[dict] = []
+    for idx in selected_indices:
+        start = max(0, idx - 1)
+        end = min(len(sentences), idx + 2)
+        window = " ".join(sentences[start:end]).strip()
+        if len(window) > 1200:
+            window = sentences[idx][:1200]
+        sec_name, page_num = _locate_section_and_page(sentences[idx], sections, pages)
+        # Recompute score for reporting
+        rel = next((s for s, i in scored if i == idx), 0.5)
+        passages.append({
+            "premise": window,
+            "sentence": sentences[idx],
+            "section": sec_name,
+            "page": page_num,
+            "relevance": round(float(rel), 3),
+        })
+    return passages
+
+
+def evaluate_claim_with_nli(
+    text: str,
+    hypothesis: str,
+    *,
+    pattern: str | None = None,
+    sections: dict | None = None,
+    pages: list[dict] | None = None,
+    allow_weak_signal: bool = True,
+    use_nli: bool = True,
+) -> dict:
+    """Evaluate a manuscript claim using hybrid rule-based + local NLI evidence aggregation.
+
+    Preserves objective fallback when NLI is disabled or unavailable, and never
+    allows unrelated negative sentences or prior/future work to masquerade as
+    completed current-study evidence.
+    """
+    rule_res = (
+        evaluate_pattern_evidence(text, pattern, allow_weak_signal=allow_weak_signal)
+        if pattern
+        else {"status": "Insufficient evidence", "passed": False, "credit": 0.0, "evidence": [], "contradiction": None}
+    )
+
+    # Dedicated section presence support (avoid false negatives when a clear section exists)
+    hyp_low = (hypothesis or "").lower()
+    if sections:
+        if "limitations" in hyp_low and len((sections.get("limitations") or "").split()) >= 12:
+            lim_sents = split_sentences_for_validation(sections["limitations"])
+            if lim_sents and not any(
+                re.search(r"\b(?:does\s+not\s+include|no\s+discussion\s+of|without)\b.*\blimitations?\b", s, re.I)
+                for s in lim_sents[:3]
+            ):
+                return {
+                    "status": "Supported",
+                    "passed": True,
+                    "credit": 1.0,
+                    "evidence": [lim_sents[0][:240]],
+                    "contradiction": None,
+                    "nli_used": False,
+                    "nli_details": [],
+                }
+        if not rule_res.get("contradiction") and "dataset, corpus, or study materials" in hyp_low and len((sections.get("dataset") or "").split()) >= 12:
+            ds_sents = split_sentences_for_validation(sections["dataset"])
+            if ds_sents:
+                return {
+                    "status": "Supported",
+                    "passed": True,
+                    "credit": 1.0,
+                    "evidence": [ds_sents[0][:240]],
+                    "contradiction": None,
+                    "nli_used": False,
+                    "nli_details": [],
+                }
+
+    # Quantitative ± dispersion notation (e.g. "0.81 ± 0.03") in current-study text supports variance reporting
+    if (
+        "variance or dispersion" in hyp_low
+        and not rule_res.get("contradiction")
+        and re.search(r"\d+(?:\.\d+)?%?\s*±\s*\d+(?:\.\d+)?%?", text)
+    ):
+        pm_m = re.search(r"[^.!?\n]{10,220}\d+(?:\.\d+)?%?\s*±\s*\d+(?:\.\d+)?%?[^.!?\n]*[.!?]?", text)
+        if pm_m and not _PRIOR_WORK_MARKER_RE.search(pm_m.group(0)) and not _FUTURE_WORK_MARKER_RE.search(pm_m.group(0)):
+            return {
+                "status": "Supported",
+                "passed": True,
+                "credit": 1.0,
+                "evidence": [pm_m.group(0).strip()[:240]],
+                "contradiction": None,
+                "nli_used": False,
+                "nli_details": [],
+            }
+
+    if not use_nli:
+        return {**rule_res, "nli_used": False, "nli_details": []}
+
+    from app import nli_engine
+
+    status_info = nli_engine.nli_status()
+    if not status_info.get("nli_enabled"):
+        return {**rule_res, "nli_used": False, "nli_details": []}
+
+    passages = retrieve_candidate_passages(
+        text,
+        pattern,
+        hypothesis=hypothesis,
+        sections=sections,
+        pages=pages,
+        max_passages=6,
+    )
+    if not passages:
+        return {**rule_res, "nli_used": False, "nli_details": []}
+
+    pairs = [(p["premise"], hypothesis) for p in passages]
+    nli_preds = nli_engine.predict_batch(pairs)
+    if not nli_preds:
+        return {**rule_res, "nli_used": False, "nli_details": []}
+
+    # If a 3-sentence window diluted a self-contained sentence into neutral/abstained,
+    # re-score the focal sentence itself (unless the window was a clear contradiction).
+    refined_preds = list(nli_preds)
+    retry_indices = [
+        i for i, (p, pred) in enumerate(zip(passages, nli_preds))
+        if (pred.abstained or pred.predicted_label == "neutral")
+        and p["sentence"] != p["premise"]
+        and len(p["sentence"]) >= 35
+    ]
+    if retry_indices:
+        retry_res = nli_engine.predict_batch([(passages[i]["sentence"], hypothesis) for i in retry_indices])
+        for idx, rpred in zip(retry_indices, retry_res):
+            if not rpred.abstained and rpred.predicted_label != "neutral":
+                refined_preds[idx] = rpred
+    nli_preds = refined_preds
+
+    entailment_hits: list[dict] = []
+    contradiction_hits: list[dict] = []
+    future_only_hits: list[dict] = []
+    prior_only_hits: list[dict] = []
+    abstained_count = 0
+    details: list[dict] = []
+
+    for passage, pred in zip(passages, nli_preds):
+        sent = passage["sentence"]
+        prem = passage["premise"]
+        is_future = bool(_FUTURE_WORK_MARKER_RE.search(sent)) and not bool(_CURRENT_STUDY_MARKER_RE.search(sent))
+        is_prior = (
+            bool(_PRIOR_WORK_MARKER_RE.search(sent))
+            or (sent.lstrip().startswith("(") and bool(_PRIOR_WORK_MARKER_RE.search(prem)))
+        ) and not bool(_CURRENT_STUDY_MARKER_RE.search(sent))
+        is_neg_outcome = bool(_NEGATIVE_OUTCOME_RE.search(sent))
+
+        detail = {
+            "sentence": sent[:220],
+            "section": passage.get("section"),
+            "page": passage.get("page"),
+            "label": pred.predicted_label,
+            "entailment": pred.entailment_score,
+            "contradiction": pred.contradiction_score,
+            "neutral": pred.neutral_score,
+            "confidence": pred.confidence,
+            "abstained": pred.abstained,
+            "engine": pred.active_engine,
+            "future_work": is_future,
+            "prior_work": is_prior,
+            "negative_outcome": is_neg_outcome,
+        }
+        details.append(detail)
+
+        if pred.abstained:
+            abstained_count += 1
+            continue
+
+        if pred.predicted_label == "entailment":
+            if is_prior:
+                prior_only_hits.append(detail)
+            elif not is_future:
+                entailment_hits.append(detail)
+        elif pred.predicted_label == "contradiction":
+            # Do not let missing *external* dataset validation contradict basic dataset existence
+            if (
+                "dataset, corpus, or study materials" in hyp_low
+                and re.search(r"\b(?:external|held[- ]out|independent)\s+(?:dataset|cohort)\b", sent, re.I)
+            ):
+                continue
+            # A negative experimental outcome (e.g. "did not outperform baseline")
+            # still confirms the experiment/comparison was actually performed.
+            if is_neg_outcome and ("perform" in hypothesis.lower() or "compar" in hypothesis.lower() or "test" in hypothesis.lower()):
+                entailment_hits.append(detail)
+            elif is_future:
+                future_only_hits.append(detail)
+            elif not is_prior:
+                contradiction_hits.append(detail)
+
+    # Aggregate across passages
+    if entailment_hits and not contradiction_hits:
+        ev = [d["sentence"] for d in entailment_hits[:2]] or rule_res.get("evidence", [])
+        return {
+            "status": "Supported",
+            "passed": True,
+            "credit": 1.0,
+            "evidence": ev,
+            "contradiction": None,
+            "nli_used": True,
+            "nli_details": details,
+        }
+
+    if contradiction_hits and not entailment_hits:
+        top_c = max(contradiction_hits, key=lambda d: d["contradiction"])
+        # Do not let missing *external* dataset validation contradict basic dataset existence
+        if (
+            "dataset, corpus, or study materials" in hyp_low
+            and re.search(r"\b(?:external|held[- ]out|independent)\s+(?:dataset|cohort)\b", top_c["sentence"], re.I)
+            and rule_res.get("status") in ("Supported", "Partially supported")
+            and not rule_res.get("contradiction")
+        ):
+            return {
+                "status": rule_res["status"],
+                "passed": True,
+                "credit": rule_res["credit"],
+                "evidence": rule_res.get("evidence", []),
+                "contradiction": None,
+                "nli_used": True,
+                "nli_details": details,
+            }
+        # If rule-based found direct current-study Support (with no rule contradiction),
+        # require high NLI contradiction confidence (>= 0.85) on the focal sentence
+        # before overriding into Contradicted, avoiding adjacent-sentence spillover.
+        if (
+            (rule_res.get("status") == "Supported" or (allow_weak_signal and rule_res.get("status") == "Partially supported"))
+            and not rule_res.get("contradiction")
+            and (top_c["contradiction"] < 0.85 or not _NEGATION_OR_OMISSION_RE.search(top_c["sentence"]))
+        ):
+            return {
+                "status": rule_res["status"],
+                "passed": True,
+                "credit": rule_res["credit"],
+                "evidence": rule_res.get("evidence", []),
+                "contradiction": None,
+                "nli_used": True,
+                "nli_details": details,
+            }
+        return {
+            "status": "Contradicted",
+            "passed": False,
+            "credit": 0.0,
+            "evidence": [],
+            "contradiction": {
+                "claim": hypothesis,
+                "quote": top_c["sentence"],
+                "section": top_c.get("section") or "Manuscript",
+                "page": top_c.get("page"),
+                "reason": f"NLI detected contradiction ({top_c['contradiction']:.2f} confidence): {top_c['sentence']}",
+            },
+            "nli_used": True,
+            "nli_details": details,
+        }
+
+    if entailment_hits and contradiction_hits:
+        top_c = max(contradiction_hits, key=lambda d: d["contradiction"])
+        top_e = max(entailment_hits, key=lambda d: d["entailment"])
+        # If rule-based also detected an explicit contradiction or NLI contradiction is strong
+        if rule_res.get("contradiction") or (top_c["contradiction"] >= 0.85 and top_c["contradiction"] > top_e["entailment"]):
+            return {
+                "status": "Contradicted",
+                "passed": False,
+                "credit": 0.0,
+                "evidence": [top_e["sentence"]],
+                "contradiction": {
+                    "claim": hypothesis,
+                    "quote": top_c["sentence"],
+                    "section": top_c.get("section") or "Manuscript",
+                    "page": top_c.get("page"),
+                    "reason": f"Conflicting manuscript evidence: {top_c['sentence']}",
+                },
+                "nli_used": True,
+                "nli_details": details,
+            }
+        return {
+            "status": "Partially supported",
+            "passed": True,
+            "credit": 0.5,
+            "evidence": [top_e["sentence"]],
+            "contradiction": None,
+            "nli_used": True,
+            "nli_details": details,
+        }
+
+    if future_only_hits and not entailment_hits:
+        return {
+            "status": "Insufficient evidence",
+            "passed": False,
+            "credit": 0.0,
+            "evidence": [],
+            "contradiction": {
+                "claim": hypothesis,
+                "quote": future_only_hits[0]["sentence"],
+                "section": future_only_hits[0].get("section") or "Future work",
+                "page": future_only_hits[0].get("page"),
+                "reason": "Described as future work rather than completed in the current study.",
+            },
+            "nli_used": True,
+            "nli_details": details,
+        }
+
+    if prior_only_hits and not entailment_hits:
+        return {
+            "status": "Insufficient evidence",
+            "passed": False,
+            "credit": 0.0,
+            "evidence": [],
+            "contradiction": rule_res.get("contradiction"),
+            "nli_used": True,
+            "nli_details": details,
+        }
+
+    if rule_res.get("status") == "Contradicted":
+        c_stmt = str((rule_res.get("contradiction") or {}).get("statement") or "")
+        if (
+            "dataset, corpus, or study materials" in hyp_low
+            and re.search(r"\b(?:external|held[- ]out|independent)\s+(?:dataset|cohort)\b", c_stmt, re.I)
+        ):
+            cleaned_text = re.sub(r"[^.!?\n]*\b(?:external|held[- ]out|independent)\s+(?:dataset|cohort)\b[^.!?\n]*[.!?]?", " ", text, flags=re.I)
+            recheck = evaluate_pattern_evidence(cleaned_text, pattern, allow_weak_signal=allow_weak_signal) if pattern else None
+            if recheck and recheck.get("passed"):
+                return {**recheck, "nli_used": True, "nli_details": details}
+        return {
+            "status": "Contradicted",
+            "passed": False,
+            "credit": 0.0,
+            "evidence": [],
+            "contradiction": rule_res.get("contradiction"),
+            "nli_used": True,
+            "nli_details": details,
+        }
+
+    # Neutral or abstained across passages: preserve rule-based support if it was
+    # a strong direct match (Supported) or if allow_weak_signal is True, provided
+    # no contradictions/future-only/prior-only flags were triggered.
+    if not rule_res.get("contradiction"):
+        if rule_res.get("status") == "Supported":
+            return {
+                "status": "Supported",
+                "passed": True,
+                "credit": 1.0,
+                "evidence": rule_res.get("evidence", []),
+                "contradiction": None,
+                "nli_used": True,
+                "nli_details": details,
+            }
+        if rule_res.get("status") == "Partially supported" and allow_weak_signal:
+            return {
+                "status": "Partially supported",
+                "passed": True,
+                "credit": 0.5,
+                "evidence": rule_res.get("evidence", []),
+                "contradiction": None,
+                "nli_used": True,
+                "nli_details": details,
+            }
+
+    return {
+        "status": "Insufficient evidence",
+        "passed": False,
+        "credit": 0.0,
+        "evidence": [],
+        "contradiction": rule_res.get("contradiction"),
+        "nli_used": True,
+        "nli_details": details,
     }

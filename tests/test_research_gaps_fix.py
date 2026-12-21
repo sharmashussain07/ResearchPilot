@@ -389,3 +389,44 @@ def test_universal_multi_domain_and_user_isolation(monkeypatch):
     assert all("Histopathology" not in rp["title"] for rp in gB["relevant_papers"])
     assert gB["structured_gaps"]
 
+
+
+def test_retrieval_statistics_reconcile_and_objective_distinction():
+    from unittest.mock import patch
+    from app import parsing, scholarly
+
+    # 1. Explicit vs inferred vs missing objective extraction across abstract/intro/method
+    explicit_text = (
+        "Abstract\nWe study soil moisture.\n"
+        "1. Introduction\nBackground text here.\n"
+        "2. Methodology\nOur main objective is to calibrate low-cost moisture sensors across clay soils.\n"
+    )
+    st_exp = parsing.extract_structured_elements(explicit_text, {"introduction": "Background text here.", "method": "Our main objective is to calibrate low-cost moisture sensors across clay soils."}, "We study soil moisture.")
+    assert st_exp["objectives_origin"] == "extracted"
+    assert "calibrate low-cost moisture sensors" in st_exp["research_objectives"]
+
+    inferred_text = (
+        "Abstract\nWe investigate crop yield stability.\n"
+        "1. Introduction\nWe present a seasonal regression model.\n"
+    )
+    st_inf = parsing.extract_structured_elements(inferred_text, {"introduction": "We present a seasonal regression model."}, "We investigate crop yield stability.")
+    assert st_inf["objectives_origin"] == "inferred"
+
+    st_miss = parsing.extract_structured_elements("General background only.", {}, "")
+    assert st_miss["objectives_origin"] == "missing"
+    assert st_miss["research_objectives"] == ""
+
+    # 2. Retrieval statistics reconciliation: duplicates + accepted + manual_review + rejected == total_retrieved
+    sample_works = [
+        {"id": "W1", "title": "Soil Moisture Sensor Calibration in Clay", "year": 2024, "doi": "https://doi.org/10.1000/s1", "url": "https://doi.org/10.1000/s1", "abstract": "Calibrating low-cost soil moisture sensors in clay soils.", "topics": ["Soil", "Agriculture"], "cited_by": 10, "source": "OpenAlex", "sources": ["OpenAlex"]},
+        {"id": "W1_DUP", "title": "Soil Moisture Sensor Calibration in Clay", "year": 2024, "doi": "https://doi.org/10.1000/s1", "url": "https://doi.org/10.1000/s1", "abstract": "", "topics": ["Soil"], "cited_by": 10, "source": "Crossref", "sources": ["Crossref"]},
+        {"id": "W2_IRR", "title": "Quantum Cryptography over Optical Fibers", "year": 2023, "doi": "https://doi.org/10.1000/q1", "url": "https://doi.org/10.1000/q1", "abstract": "Quantum key distribution over optical fiber networks.", "topics": ["Quantum Cryptography"], "cited_by": 5, "source": "OpenAlex", "sources": ["OpenAlex"]},
+    ]
+    with patch("app.scholarly.search_works", return_value=sample_works), \
+         patch("app.scholarly.search_crossref", return_value=[]), \
+         patch("app.scholarly.search_semantic_scholar", return_value=[]):
+        res = scholarly.related_for("Soil Moisture Sensor Calibration", ["soil moisture", "sensors", "clay"], "Calibrating soil moisture sensors in clay soils.")
+    d = res["retrieval_diagnostics"]
+    assert d["total_retrieved"] == d["duplicates_removed"] + d["accepted_count"] + d["manual_review_count"] + d["rejected_count"]
+    assert d["duplicates_removed"] >= 1
+    assert d["rejected_count"] >= 1

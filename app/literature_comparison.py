@@ -169,6 +169,27 @@ def retrieve_and_compare_literature(
                 for ai, ak in enumerate(active_aspects):
                     sim_rows[wi][ak] = round(max(0.0, embeddings.cosine_similarity(s_vecs[ai], t_vecs[wi])), 3)
 
+        # Supplement candidate ranking with SPECTER2 proximity when enabled
+        try:
+            from . import config, scientific_embeddings
+
+            if config.SCIENTIFIC_EMBEDDINGS_ENABLED and (title or abstract):
+                sci_docs = [{"title": title or "", "abstract": abstract or ""}] + [
+                    {"title": w.get("title") or "", "abstract": w.get("abstract") or "", "doi": w.get("doi")}
+                    for w in relevant_pool
+                ]
+                sci_res = scientific_embeddings.embed_documents(sci_docs, db=db)
+                if sci_res and sci_res[0].vector is not None:
+                    q_vec = sci_res[0].vector
+                    for wi, r in enumerate(sci_res[1:]):
+                        if r.vector is not None:
+                            sim_rows[wi]["specter2_proximity"] = round(
+                                max(0.0, scientific_embeddings.cosine_similarity(q_vec, r.vector)), 3
+                            )
+                    emb_engine = f"{sci_res[0].model_name}+{sci_res[0].adapter_name}"
+        except Exception:
+            pass
+
     ranked_indices = sorted(
         range(len(relevant_pool)),
         key=lambda wi: (

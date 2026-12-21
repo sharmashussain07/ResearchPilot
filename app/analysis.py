@@ -8,9 +8,10 @@ Every check and finding is grounded in the manuscript text:
 - Internal readiness indicators are NOT validated predictors of acceptance.
 """
 import re
+import time
 from datetime import datetime, timezone
-from . import config, llm
-from .evidence import evaluate_pattern_evidence
+from . import config, llm, nli_engine, scoring_engine, scientific_embeddings
+from .evidence import evaluate_claim_with_nli, evaluate_pattern_evidence
 from .parsing import find_page_for_quote, verify_quote_in_text, extract_structured_elements
 from .schemas import (
     AnalysisReport,
@@ -201,8 +202,25 @@ def _ctx_check(
     pages: list[dict] | None = None,
     allow_weak_signal: bool = True,
     contradictions_out: list[dict] | None = None,
+    hypothesis: str | None = None,
+    sections: dict | None = None,
+    use_nli: bool = True,
+    nli_calls_out: list[int] | None = None,
 ) -> CheckItem:
-    res = evaluate_pattern_evidence(text, pattern, allow_weak_signal=allow_weak_signal)
+    if hypothesis:
+        res = evaluate_claim_with_nli(
+            text,
+            hypothesis,
+            pattern=pattern,
+            sections=sections,
+            pages=pages,
+            allow_weak_signal=allow_weak_signal,
+            use_nli=use_nli,
+        )
+        if nli_calls_out is not None and res.get("nli_used"):
+            nli_calls_out.append(len(res.get("nli_details") or []))
+    else:
+        res = evaluate_pattern_evidence(text, pattern, allow_weak_signal=allow_weak_signal)
     if res.get("contradiction") and contradictions_out is not None:
         contradictions_out.append({
             "check_id": cid,
@@ -382,11 +400,20 @@ def _detect_paper_profile(text: str, sec: dict, abstract: str) -> dict:
         re.search(r"\b(?:theorem|lemma|proof|corollary|conceptual framework|theoretical analysis|position paper)\b", low)
         and not has_exp_signals
     )
+    is_qualitative = bool(
+        re.search(r"\b(?:semi-structured interviews?|focus groups?|thematic analysis|grounded theory|ethnograph(?:y|ic)|phenomenolog(?:y|ical)|qualitative study)\b", low)
+        and not re.search(r"\b(?:p\s*[<=>]\s*0?\.\d+|ablation|cross[- ]validation|f1|auroc|rmse)\b", low)
+    )
+    is_ml_or_ablation = bool(
+        re.search(r"\b(?:ablation|neural network|transformer|convolutional|\bcnn\b|\bgnn\b|deep learning|machine learning|classifier|hyper-?parameter|epoch|architecture|module)\b", low)
+    )
     return {
-        "is_empirical": has_exp_signals and not is_review,
-        "is_non_experimental": is_review or is_theoretical or not has_exp_signals,
+        "is_empirical": has_exp_signals and not is_review and not is_qualitative,
+        "is_non_experimental": is_review or is_theoretical or is_qualitative or not has_exp_signals,
         "is_review": is_review,
         "is_theoretical": is_theoretical,
+        "is_qualitative": is_qualitative,
+        "is_ml_or_ablation": is_ml_or_ablation,
     }
 
 
@@ -531,6 +558,37 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
 
     # --- Problem and clarity
     aw = len(abstract.split())
+    # Implicit research question fallback when explicit RQ/hypothesis label is absent
+    rq_chk = _ctx_check(
+        "rq", "Research question or hypothesis is named", body,
+        r"research question|hypothes[ie]s|\bRQ\s?\d",
+        "Name your research questions or hypotheses explicitly.",
+        1, "introduction", pages=pages, contradictions_out=contradictions,
+        hypothesis="The manuscript states specific research questions or hypotheses.", sections=sec,
+    )
+    if rq_chk.passed is False and rq_chk.evidence_status != "Contradicted":
+        imp_m = re.search(
+            r"[^.!?]{15,240}\b(?:we\s+(?:investigate|examine|test)\s+(?:whether|how)|"
+            r"this\s+(?:study|paper)\s+(?:examines|investigates)\s+(?:whether|how|the\s+effect)|"
+            r"aims?\s+to\s+(?:determine|investigate|examine))\b[^.!?]*[.!?]",
+            abstract + " " + intro,
+            re.I,
+        )
+        if imp_m:
+            rq_chk = _make_check(
+                "rq",
+                "Research question or hypothesis is named",
+                True,
+                [imp_m.group(0).strip()],
+                "Consider numbering explicit research questions (RQ1, RQ2) or formal hypotheses.",
+                1,
+                "introduction",
+                pages,
+                confidence="medium",
+                evidence_status="Partially supported",
+                credit=0.5,
+            )
+
     cats["problem"] = [
         _make_check(
             "abstract_len", "Abstract present and a usable length (80–350 words)",
@@ -544,19 +602,16 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
             r"\b(problem|challenge|gap|limitation|lack|remains|difficult|however|open question)\b",
             "State the specific problem or gap in the first paragraph of the introduction.",
             2, "introduction", pages=pages, contradictions_out=contradictions,
+            hypothesis="The manuscript states a research problem or gap.", sections=sec,
         ),
         _ctx_check(
             "objective", "Objective or aim is explicit", abstract + " " + intro,
             r"\b(we (propose|present|introduce|develop|investigate|study|aim|examine)|this (paper|study|work|article) (proposes|presents|aims|investigates|examines|introduces)|objective|aim of)\b",
             "Add one sentence beginning 'In this paper we…' that names the objective.",
             2, "introduction", pages=pages, contradictions_out=contradictions,
+            hypothesis="The manuscript states an explicit research objective or aim.", sections=sec,
         ),
-        _ctx_check(
-            "rq", "Research question or hypothesis is named", body,
-            r"research question|hypothes[ie]s|\bRQ\s?\d",
-            "Name your research questions or hypotheses explicitly.",
-            1, "introduction", pages=pages, contradictions_out=contradictions,
-        ),
+        rq_chk,
         _make_check(
             "intro", "Introduction section detected", "introduction" in sec,
             [], "Add a clearly headed Introduction.", 1, "introduction", pages, confidence="high",
@@ -570,18 +625,21 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
             r"(our|main|key|major|primary) contributions?|contributions? of this|we (make|summari[sz]e|claim)|\bnovel\b|first (to|study|work)|to the best of our knowledge",
             "List 2–4 concrete contributions at the end of the introduction.",
             2, "introduction", pages=pages, contradictions_out=contradictions,
+            hypothesis="The authors state the contributions of this study.", sections=sec,
         ),
         _ctx_check(
             "differentiation", "Differences from prior work are stated", body,
             r"unlike|in contrast to|differs? from|compared (to|with) (prior|previous|existing)|distinguish(?:es)? (?:our|this) (?:work|approach|method)",
             "Say explicitly how this work differs from the closest prior papers.",
             2, "related", pages=pages, contradictions_out=contradictions,
+            hypothesis="The manuscript explains how this work differs from prior research.", sections=sec,
         ),
         _ctx_check(
             "novelty_evidence", "Contribution claims are backed by theoretical or empirical evidence", body,
             r"(?:theorem|proof|empirical(?:ly)?|ablation|outperform|gain of|improves? over|demonstrates? that (?:our|the proposed))",
             "Back each contribution claim with specific theoretical or empirical evidence.",
             2, "results", pages=pages, allow_weak_signal=False, contradictions_out=contradictions,
+            hypothesis="The study provides empirical or theoretical evidence supporting its contribution claims.", sections=sec,
         ),
     ]
     if related:
@@ -612,18 +670,21 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
             r"data ?set|corpus|participants|samples?\b|collected|respondents|benchmark data|cohort|materials",
             "Describe the data: source, size, splits, and preprocessing.",
             2, "method", pages=pages, contradictions_out=contradictions,
+            hypothesis="The manuscript describes the dataset, corpus, or study materials used.", sections=sec,
         ),
         _ctx_check(
             "repro", "Reproducibility details are given", body,
             r"hyper-?parameter|learning rate|implementation details|code (is )?(publicly )?available|github\.com|open[- ]source|random seed|software version|protocol|reproducib",
             "Report hyperparameters, software versions, protocols, and share code/data if possible.",
             2, "method", pages=pages, contradictions_out=contradictions,
+            hypothesis="The manuscript provides reproducibility details such as hyperparameters, protocols, or code availability.", sections=sec,
         ),
         _ctx_check(
             "assumptions", "Assumptions or scope are stated", body,
             r"assum(e|ption)|we (do not|don't) consider|scope of|out of scope|boundary condition",
             "State assumptions and what is out of scope.",
             1, "method", pages=pages, contradictions_out=contradictions,
+            hypothesis="The manuscript states its assumptions or scope.", sections=sec,
         ),
     ]
 
@@ -631,16 +692,17 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
     is_emp = profile["is_empirical"]
     nfig = len(re.findall(r"\b(?:Table|Fig\.?|Figure)\s*\d+", body))
 
-    def _exp_check(cid: str, label: str, pattern: str, advice: str, weight: int = 1, section: str = "results", allow_weak: bool = False) -> CheckItem:
-        if not is_emp:
+    def _exp_check(cid: str, label: str, pattern: str, advice: str, weight: int = 1, section: str = "results", allow_weak: bool = False, hypothesis: str | None = None, applicable: bool = True) -> CheckItem:
+        if not is_emp or not applicable:
             return _make_check(
                 cid, label, None, [],
-                "Not applicable to non-experimental/theoretical/review methodology.",
+                "Not applicable to this manuscript's research methodology.",
                 weight, section, pages, confidence="medium", evidence_status="Not applicable", credit=None,
             )
         return _ctx_check(
             cid, label, body, pattern, advice,
             weight=weight, section=section, pages=pages, allow_weak_signal=allow_weak, contradictions_out=contradictions,
+            hypothesis=hypothesis, sections=sec,
         )
 
     cats["experiments"] = [
@@ -656,60 +718,71 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
             r"baseline|compared (with|against|to)|state[- ]of[- ]the[- ]art|benchmark|control group",
             "Compare against at least one recognised baseline or control condition.",
             weight=2, section="results", allow_weak=True,
+            hypothesis="The study performed baseline or comparator evaluations.",
         ),
         _exp_check(
             "metrics", "Evaluation metrics are defined and reported",
             r"accuracy|precision|recall|\bF1\b|\bAUC\b|AUROC|RMSE|\bMAE\b|BLEU|error rate|effect size|mean (squared|absolute)",
             "Define quantitative evaluation metrics and justify why they fit the task.",
             weight=2, section="results", allow_weak=True,
+            hypothesis="The study defined and reported quantitative evaluation metrics.",
         ),
         _exp_check(
             "ablation", "Controlled ablation or sensitivity analysis performed",
             r"\bablation\b|sensitivity analysis|component removal|without (the )?(proposed|module|component)",
             "Conduct a controlled ablation or sensitivity study to isolate component contributions.",
             weight=2, section="results", allow_weak=False,
+            hypothesis="The study performed a controlled ablation or sensitivity analysis.",
+            applicable=profile["is_ml_or_ablation"] or ("ablation" in body.lower()),
         ),
         _exp_check(
             "stats_sig", "Statistical significance testing performed",
             r"p\s*[<=>]\s*0?\.\d+|statistical(?:ly)?\s+(?:test(?:ing|s)?|significan(?:ce|t))|t-test|ANOVA|Wilcoxon|Mann[- ]Whitney|chi[- ]square|hypothesis test",
             "Perform and report statistical significance tests (e.g., p-values, paired tests) rather than point differences alone.",
             weight=2, section="results", allow_weak=False,
+            hypothesis="The study performed statistical significance testing.",
         ),
         _exp_check(
             "variance", "Variance or dispersion reported (e.g., SD, IQR)",
             r"standard deviation|±|\bstd\b|\bSD\b|variance|interquartile|IQR|standard error|\bSEM\b",
             "Report mean and standard deviation / dispersion across runs or folds.",
             weight=2, section="results", allow_weak=False,
+            hypothesis="The study reported variance or dispersion such as standard deviation.",
         ),
         _exp_check(
             "repeated_runs", "Repeated independent experimental runs conducted",
             r"(?:three|five|ten|\d+)\s+(?:independent\s+)?(?:runs|trials|repetitions|random\s+seeds)|repeated\s+(?:experiments|runs|trials)|across\s+\d+\s+seeds",
             "Run multiple independent trials with distinct random seeds and report aggregate performance.",
             weight=1, section="results", allow_weak=False,
+            hypothesis="The study performed repeated independent experimental runs or trials.",
         ),
         _exp_check(
             "cross_val", "Cross-validation performed",
             r"(?:\d+-fold|k-fold|stratified|leave-one-out)\s+cross[- ]validation|\bcross[- ]validation\b",
             "Use k-fold or stratified cross-validation where sample size permits.",
             weight=1, section="results", allow_weak=False,
+            hypothesis="The study performed cross-validation.",
         ),
         _exp_check(
             "confidence_intervals", "Confidence intervals reported",
             r"(?:\d+%\s+)?confidence interval|\b95%\s*CI\b",
             "Report 95% confidence intervals for primary evaluation metrics.",
             weight=1, section="results", allow_weak=False,
+            hypothesis="The study reported confidence intervals.",
         ),
         _exp_check(
             "external_val", "External or out-of-distribution validation performed",
             r"external validation|multi[- ]center|independent cohort|out[- ]of[- ]distribution|held[- ]out dataset",
             "Validate on an external or independent cohort/dataset to test generalization.",
             weight=1, section="results", allow_weak=False,
+            hypothesis="The study performed external or out-of-distribution validation.",
         ),
         _ctx_check(
             "limits", "Limitations are explicitly discussed", body,
             r"\blimitations?\b|threats to validity|shortcomings?",
             "Add an explicit Limitations paragraph discussing constraints and threats to validity.",
             1, "limitations", pages=pages, contradictions_out=contradictions,
+            hypothesis="The manuscript explicitly discusses its limitations.", sections=sec,
         ),
         _make_check(
             "figs", "Tables/figures are referenced in the text",
@@ -721,7 +794,38 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
         ),
     ]
 
-    # --- Structure and writing
+    # Prevent double penalties between variance (SD/IQR) and confidence intervals
+    exp_map = {c.id: c for c in cats["experiments"]}
+    if exp_map["variance"].passed is True and exp_map["confidence_intervals"].passed is False and exp_map["confidence_intervals"].evidence_status != "Contradicted":
+        cats["experiments"] = [
+            _make_check(
+                c.id, c.label, None, [],
+                "Dispersion already reported via standard deviation/variance; confidence intervals optional.",
+                c.weight, c.section, pages, confidence="medium", evidence_status="Not applicable", credit=None,
+            ) if c.id == "confidence_intervals" else c
+            for c in cats["experiments"]
+        ]
+    elif exp_map["confidence_intervals"].passed is True and exp_map["variance"].passed is False and exp_map["variance"].evidence_status != "Contradicted":
+        cats["experiments"] = [
+            _make_check(
+                c.id, c.label, None, [],
+                "Uncertainty already reported via confidence intervals; separate SD optional.",
+                c.weight, c.section, pages, confidence="medium", evidence_status="Not applicable", credit=None,
+            ) if c.id == "variance" else c
+            for c in cats["experiments"]
+        ]
+
+    # --- Structure and writing (no arbitrary length penalty unless venue target provided)
+    meta = ctx.get("meta") or {}
+    t_min_w = meta.get("target_min_words")
+    t_max_w = meta.get("target_max_words")
+    has_len_target = (t_min_w is not None) or (t_max_w is not None)
+    len_ok = None
+    if has_len_target:
+        lo = int(t_min_w or 0)
+        hi = int(t_max_w or 100000)
+        len_ok = lo <= nwords <= hi
+
     core = [k for k in ("abstract", "introduction", "method", "results", "conclusion") if k in sec or (k == "abstract" and abstract)]
     conc = sec.get("conclusion", "")
     ov = len(words(abstract) & words(conc)) / max(1, min(len(words(abstract)), len(words(conc)))) if abstract and conc else None
@@ -753,25 +857,30 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
             1, "references", pages, confidence="medium",
         ),
         _make_check(
-            "length", "Length is typical for a full paper (3,000–15,000 words)", 3000 <= nwords <= 15000,
-            [f"{nwords} words."],
+            "length",
+            "Manuscript length matches target venue limits" if has_len_target else "Manuscript word count (informational)",
+            len_ok,
+            [f"{nwords} words." if has_len_target else f"{nwords} words (no venue-specific word limit configured)."],
             "Check the target venue's length limits.",
-            1, None, pages, confidence="high",
+            1, None, pages, confidence="high" if has_len_target else "medium",
+            evidence_status=("Supported" if len_ok else "Insufficient evidence") if has_len_target else "Not applicable",
         ),
     ]
 
-    # --- Literature review (adaptive threshold + critical comparison)
+    # --- Literature review (no arbitrary 12/25 reference cutoff unless venue target provided)
     years = [r["year"] for r in refs if r.get("year")]
     recent = sum(1 for y in years if y >= year - 5)
     cites = len(re.findall(r"\[\d+(?:[,\u2013-]\s*\d+)*\]|\([A-Z][A-Za-z-]+(?: et al\.)?,? \d{4}[a-z]?\)", body))
-    min_refs = 25 if profile["is_review"] else (8 if nwords < 3000 else 12)
+    t_min_refs = meta.get("target_min_refs")
+    min_refs = int(t_min_refs) if t_min_refs is not None else 3
     cats["literature"] = [
         _make_check("rel_sec", "Related work / literature review section detected", "related" in sec, [], "Add a Related Work / Literature Review section.", 2, "related", pages, confidence="high"),
         _make_check(
-            "ref_count", f"Reference coverage meets expectation for paper type ({min_refs}+ entries)",
+            "ref_count",
+            f"Reference coverage meets target requirement ({min_refs}+ entries)" if t_min_refs is not None else "Scholarly references are present (3+ entries)",
             len(refs) >= min_refs,
-            [f"{len(refs)} references parsed (target >= {min_refs} for this manuscript type)."],
-            f"Broaden the literature base to at least {min_refs} relevant references (or verify reference parsing).",
+            [f"{len(refs)} references parsed" + (f" (target >= {min_refs})." if t_min_refs is not None else " (no venue-specific minimum configured).")],
+            "Ensure references are included and properly formatted.",
             2, "references", pages, confidence="high",
         ),
         _make_check(
@@ -787,27 +896,27 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
             r"(?:in contrast to|unlike|whereas|however|limitation of (?:prior|previous|existing)|remains? unresolved|gap in (?:existing|prior)|outperform|trade-?off)",
             "Critically compare prior studies (strengths, limitations, and positioning) rather than listing citations.",
             2, "related", pages=pages, contradictions_out=contradictions,
+            hypothesis="The manuscript critically compares prior studies and positions this work.", sections=sec,
         ),
     ]
 
-    # --- Deterministic Weighted Scoring
+    # --- Deterministic Weighted Scoring (full precision, single source of truth)
     categories: list[CategoryReport] = []
-    num, den, total_w = 0.0, 0.0, 0.0
+    raw_scores_by_key: dict[str, float | None] = {}
     for key, checks in cats.items():
         w = float(weights.get(key, 0))
-        total_w += w
+        scored_info = scoring_engine.score_checks(checks)
+        raw_scores_by_key[key] = scored_info["raw_score"]
+        score = scored_info["score"]
+        counts = scored_info["counts"]
         scored = [c for c in checks if c.passed is not None]
-        got = sum(c.weight * (c.credit if c.credit is not None else (1.0 if c.passed else 0.0)) for c in scored)
-        possible = sum(c.weight for c in scored)
-        score = round(100 * got / possible) if possible else None
-        if score is not None:
-            num += w * score
-            den += w
         failed = [c for c in scored if not c.passed]
         passed_list = [c.label for c in scored if c.passed]
-        unassessed = [c.label for c in checks if c.passed is None]
+        unassessed = [c.label for c in checks if c.passed is None and c.evidence_status != "Not applicable"]
         rationale = (
-            f"{len(scored) - len(failed)} of {len(scored)} applicable criteria supported ({round(got, 1)}/{possible} weighted points)."
+            f"{counts['passing_count']} of {counts['passing_count'] + counts['needs_improvement_count']} "
+            f"applicable criteria passing ({counts['supported_count']} supported, "
+            f"{counts['partially_supported_count']} partial; {scored_info['got_points']}/{scored_info['possible_points']} weighted points)."
             if scored
             else "Nothing could be assessed."
         )
@@ -831,10 +940,38 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
             )
         )
 
-    overall = round(num / den) if den else None
-    coverage = round(100 * den / total_w) if total_w else 0
-    band = None if overall is None else ("Strong" if overall >= 75 else "Developing" if overall >= 50 else "Needs work")
+    agg = scoring_engine.compute_overall_readiness(categories, weights, raw_scores_by_key=raw_scores_by_key)
+    overall = agg["overall"]
+    coverage = agg["coverage"]
+    band = agg["band"]
     quality_profile = _compute_quality_profile(categories, coverage, overall, contradictions, related)
+    quality_profile["check_summary"] = agg["check_summary"]
+    quality_profile["raw_overall"] = agg["raw_overall"]
+    quality_profile["scoring_formula"] = "Sum(weight * dimension_score) / Sum(applicable_assessed_weights)"
+    nli_st = nli_engine.nli_status()
+    sci_st = scientific_embeddings.scientific_status()
+    nli_inf_count = sum(
+        1 for c in (chk for cat in categories for chk in cat.checks)
+        if c.id in {"problem", "objective", "rq", "contribution", "differentiation", "novelty_evidence", "data", "repro", "assumptions", "baselines", "metrics", "ablation", "stats_sig", "variance", "repeated_runs", "cross_val", "confidence_intervals", "external_val", "limits", "critical_cmp"}
+        and c.evidence_status != "Not applicable"
+    )
+    quality_profile["nli_status"] = nli_st
+    quality_profile["ml_diagnostics"] = {
+        "active_nli_model": nli_st.get("active_model") or nli_st.get("configured_model"),
+        "nli_active_engine": nli_st.get("active_engine"),
+        "nli_inference_count": nli_inf_count if nli_st.get("nli_enabled") else 0,
+        "active_scientific_model": (
+            f"{sci_st['active_model']}+{sci_st['active_adapter']}"
+            if sci_st.get("active_model")
+            else sci_st.get("configured_model")
+        ),
+        "scientific_runtime": sci_st.get("inference_runtime"),
+        "document_embedding_count": 0,
+        "embedding_cache_hits": 0,
+        "evaluation_engine": "hybrid-nli+rules-2.0" if nli_st.get("nli_enabled") else "rules-2.0",
+        "fallback_reason": None,
+        "processing_duration_ms": 0.0,
+    }
     priority_fixes = _build_priority_fixes(categories, contradictions)
 
     return AnalysisReport(
@@ -999,15 +1136,13 @@ def _apply_llm_overlay(
         has_verified_llm_ev = any(ev.verified for d in linked for ev in d.evidence)
 
         if llm_score is not None and det_score is not None:
-            llm_w = 0.4 if has_verified_llm_ev else 0.2
-            blended = round((1.0 - llm_w) * det_score + llm_w * llm_score)
-            if has_contradiction:
-                blended = min(blended, det_score + 5, 60)
-            elif det_score < 50:
-                blended = min(blended, det_score + 12, 62)
-            elif not has_verified_llm_ev:
-                blended = min(blended, det_score + 10)
-            new_score = max(0, min(100, blended))
+            # Gemini cannot arbitrarily override deterministic rubric scores:
+            # bounded calibration of at most +/-5 points only when verified quotes exist.
+            if has_verified_llm_ev and not has_contradiction:
+                delta = max(-5, min(5, round(0.25 * (llm_score - det_score))))
+                new_score = max(0, min(100, det_score + delta))
+            else:
+                new_score = det_score
         elif llm_score is not None:
             new_score = min(llm_score, 65) if not has_verified_llm_ev else llm_score
         else:
@@ -1042,10 +1177,18 @@ def _apply_llm_overlay(
             )
         )
 
-    overall = round(num / den) if den else base.overall
-    coverage = round(100 * den / total_w) if total_w else base.coverage
-    band = None if overall is None else ("Strong" if overall >= 75 else "Developing" if overall >= 50 else "Needs work")
+    agg_overlay = scoring_engine.compute_overall_readiness(updated_cats, dict(base.weights))
+    overall = agg_overlay["overall"]
+    coverage = agg_overlay["coverage"]
+    band = agg_overlay["band"]
     quality_profile = _compute_quality_profile(updated_cats, coverage, overall, base.contradictions, related)
+    quality_profile["check_summary"] = agg_overlay["check_summary"]
+    quality_profile["raw_overall"] = agg_overlay["raw_overall"]
+    quality_profile["scoring_formula"] = "Sum(weight * dimension_score) / Sum(applicable_assessed_weights)"
+    if "nli_status" in base.quality_profile:
+        quality_profile["nli_status"] = base.quality_profile["nli_status"]
+    if "ml_diagnostics" in base.quality_profile:
+        quality_profile["ml_diagnostics"] = dict(base.quality_profile["ml_diagnostics"])
 
     llm_texts = [d.explanation for d in new_dims] + [w_ for d in new_dims for w_ in d.weaknesses] + [r_ for d in new_dims for r_ in d.recommendations]
     unverified_dois = _find_unverified_dois(llm_texts, full_text, ctx.get("references") or [], related)
@@ -1077,29 +1220,41 @@ def run(
     weights_override: dict | None = None,
 ) -> dict:
     """Run evidence-backed manuscript evaluation. Returns a Pydantic-validated dict."""
+    t0 = time.perf_counter()
     base = _run_rules(ctx, related=related, weights_override=weights_override)
 
+    def _finalize(rep_obj: AnalysisReport, fallback_reason: str | None = None, eval_engine: str | None = None) -> dict:
+        d = rep_obj.model_dump()
+        qp = d.setdefault("quality_profile", {})
+        diag = qp.setdefault("ml_diagnostics", {})
+        diag["processing_duration_ms"] = round((time.perf_counter() - t0) * 1000.0, 1)
+        if fallback_reason:
+            diag["fallback_reason"] = fallback_reason
+        if eval_engine:
+            diag["evaluation_engine"] = eval_engine
+        return AnalysisReport.model_validate(d).model_dump()
+
     if mode == "rules":
-        report = base.model_copy(update={"llm_status": "disabled", "llm_note": "Rule-based evaluation requested."})
-        return report.model_dump()
+        report = base.model_copy(update={"llm_status": "disabled", "llm_note": "Rule-based + local NLI evaluation requested."})
+        return _finalize(report, fallback_reason="rules_mode_requested")
 
     prov, model = llm.configured_provider()
     if not prov:
-        note = "No LLM API key configured on the server; used rule-based evaluation (rules-2.0)."
+        note = "No LLM API key configured on the server; used local NLI + rule-based evaluation (rules-2.0)."
         report = base.model_copy(update={"llm_status": "not_configured", "llm_note": note})
-        return report.model_dump()
+        return _finalize(report, fallback_reason="no_llm_api_key")
 
     try:
         raw_json, used_prov, used_model = llm.complete_json(LLM_SYSTEM_PROMPT, _prepare_llm_prompt(ctx, related))
         report = _apply_llm_overlay(base, raw_json, ctx, used_prov, used_model, related=related)
-        # Re-validate complete schema
-        return AnalysisReport.model_validate(report.model_dump()).model_dump()
+        return _finalize(report, eval_engine=f"llm:{used_prov}:{used_model}+nli")
     except Exception as e:
-        note = f"LLM evaluation unavailable ({e.__class__.__name__}: {str(e)[:140]}). Fell back to rules-2.0."
+        safe_msg = llm._sanitize_error(e)
+        note = f"LLM evaluation unavailable ({e.__class__.__name__}: {safe_msg[:140]}). Fell back to local NLI + rules-2.0."
         report = base.model_copy(
             update={"llm_status": "fallback_error", "llm_provider": prov, "llm_model": model, "llm_note": note}
         )
-        return report.model_dump()
+        return _finalize(report, fallback_reason=f"{e.__class__.__name__}: {safe_msg[:120]}")
 
 
 def compare_reports(before: dict, after: dict, from_ver: int, to_ver: int, from_id: int | None = None, to_id: int | None = None) -> dict:

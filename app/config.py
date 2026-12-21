@@ -89,6 +89,28 @@ LLM_MAX_OUTPUT_TOKENS = int(os.getenv("LLM_MAX_OUTPUT_TOKENS", "4096"))
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2").strip()
 EMBEDDING_BATCH_SIZE = max(1, int(os.getenv("EMBEDDING_BATCH_SIZE", "32")))
 
+# Local Natural Language Inference (NLI) configuration
+NLI_ENABLED = os.getenv("NLI_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+NLI_MODEL = os.getenv("NLI_MODEL", "cross-encoder/nli-deberta-v3-small").strip()
+NLI_ONNX_MODEL = os.getenv("NLI_ONNX_MODEL", "Xenova/nli-deberta-v3-small").strip()
+NLI_DEVICE = os.getenv("NLI_DEVICE", "cpu").strip()
+NLI_BATCH_SIZE = max(1, int(os.getenv("NLI_BATCH_SIZE", "8")))
+NLI_MAX_LENGTH = max(64, min(512, int(os.getenv("NLI_MAX_LENGTH", "512"))))
+NLI_CONFIDENCE_THRESHOLD = max(0.35, min(0.98, float(os.getenv("NLI_CONFIDENCE_THRESHOLD", "0.75"))))
+
+# Scientific Document Embeddings (SPECTER2 + proximity adapter) configuration
+SCIENTIFIC_EMBEDDINGS_ENABLED = os.getenv("SCIENTIFIC_EMBEDDINGS_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+SCIENTIFIC_MODEL = os.getenv("SCIENTIFIC_MODEL", "allenai/specter2_base").strip()
+SCIENTIFIC_ADAPTER = os.getenv("SCIENTIFIC_ADAPTER", "allenai/specter2").strip()
+SCIENTIFIC_ONNX_MODEL = os.getenv("SCIENTIFIC_ONNX_MODEL", "zuliaio/specter2-proximity-onnx").strip()
+SCIENTIFIC_DEVICE = os.getenv("SCIENTIFIC_DEVICE", "cpu").strip()
+SCIENTIFIC_BATCH_SIZE = max(1, int(os.getenv("SCIENTIFIC_BATCH_SIZE", "2")))
+SCIENTIFIC_CPU_THREADS = max(1, min(4, int(os.getenv("SCIENTIFIC_CPU_THREADS", "2"))))
+SCIENTIFIC_MAX_LENGTH = max(64, min(512, int(os.getenv("SCIENTIFIC_MAX_LENGTH", "512"))))
+SCIENTIFIC_CACHE_ENABLED = os.getenv("SCIENTIFIC_CACHE_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+SCIENTIFIC_QUANTIZATION = os.getenv("SCIENTIFIC_QUANTIZATION", "int8").strip().lower()
+SCIENTIFIC_MIN_FREE_RAM_MB = max(256, int(os.getenv("SCIENTIFIC_MIN_FREE_RAM_MB", "768")))
+
 # Configurable readiness weights (internal indicators, NOT validated predictors of acceptance)
 DEFAULT_READINESS_WEIGHTS = {
     "problem": 20,      # Clarity

@@ -26,9 +26,14 @@ def load_related(db, p, refresh=False):
     v = p.versions[-1]
     cached = v.related
     if cached and not refresh:
-        # Auto-invalidate legacy unfiltered caches or caches missing per-paper decisions
+        # Auto-invalidate legacy unfiltered caches or caches missing reconciled diagnostics
         diag = cached.get("retrieval_diagnostics") or {}
-        if "decisions" in diag and cached.get("queries") != ["ANONYMOUS"]:
+        if (
+            "decisions" in diag
+            and "duplicates_removed" in diag
+            and "accepted_count" in diag
+            and cached.get("queries") != ["ANONYMOUS"]
+        ):
             return cached
     if v.status == "Failed":
         raise HTTPException(422, f"Manuscript text extraction failed: {v.error or 'Please upload a readable PDF or DOCX.'}")

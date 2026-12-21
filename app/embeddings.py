@@ -56,6 +56,8 @@ def _load_chroma():
 
 
 def engine_status() -> dict:
+    from . import scientific_embeddings
+
     st_ok = False
     try:
         import importlib.util
@@ -70,11 +72,13 @@ def engine_status() -> dict:
         chroma_ok = importlib.util.find_spec("chromadb") is not None
     except Exception:
         chroma_ok = False
+    sci = scientific_embeddings.scientific_status()
     return {
         "embedding_engine": MODEL_NAME if st_ok else "sklearn-tfidf-cosine",
         "sentence_transformers_available": st_ok,
         "vector_store": "chromadb+sqlite-cache" if chroma_ok else "sqlite-embedding-cache",
         "chromadb_available": chroma_ok,
+        "scientific_embeddings": sci,
     }
 
 

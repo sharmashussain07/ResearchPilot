@@ -215,6 +215,15 @@ def _log_usage(
             pass
 
 
+def _sanitize_error(err: Exception | str) -> str:
+    """Strip URLs, query parameters (e.g. ?key=...), and internal tracebacks."""
+    raw = str(err or "")
+    # Remove any URLs including query strings with API keys
+    cleaned = re.sub(r"https?://\S+", "[redacted-url]", raw)
+    cleaned = re.sub(r"([?&](?:key|api_key|token)=)[^&\s'\"]+", r"\1[REDACTED]", cleaned, flags=re.I)
+    return cleaned.splitlines()[0][:180] if cleaned else "Unknown error"
+
+
 def complete_json(
     system_prompt: str,
     user_prompt: str,
@@ -273,12 +282,13 @@ def complete_json(
                 if not retryable:
                     break
                 retry_after = 0.0
-                if isinstance(e, httpx.HTTPStatusError) and e.response.status_code == 429:
+                if isinstance(e, httpx.HTTPStatusError) and e.response.status_code in (429, 503):
                     try:
                         retry_after = min(15.0, float(e.response.headers.get("Retry-After", "0") or 0))
                     except ValueError:
                         retry_after = 0.0
-                delay = max(retry_after, (1.5 * (attempt + 1)) + random.uniform(0, 0.75))
+                exp_backoff = min(12.0, 1.5 * (2 ** attempt))
+                delay = max(retry_after, exp_backoff + random.uniform(0.0, 0.5))
                 time.sleep(delay)
 
     _log_usage(
@@ -293,7 +303,7 @@ def complete_json(
         error_type=last_err.__class__.__name__ if last_err else "LLMError",
     )
     raise LLMError(
-        f"LLM evaluation failed after {attempts} attempt(s): {last_err.__class__.__name__}: {str(last_err)[:180]}"
+        f"LLM evaluation failed after {attempts} attempt(s): {last_err.__class__.__name__}: {_sanitize_error(last_err)}"
     )
 
 

@@ -9,11 +9,11 @@ from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Request
 from pydantic import BaseModel
 from sqlalchemy import select, delete
 from sqlalchemy.orm import Session
-from . import analysis, llm, embeddings, vector_store, novelty as novelty_engine
+from . import analysis, llm, embeddings, vector_store, novelty as novelty_engine, scoring_engine, scientific_embeddings
 from .config import UPLOAD_DIR, MAX_UPLOAD_MB, ALLOWED_EXT
 from .db import get_db
 from .models import (User, Paper, PaperVersion, AnalysisRun, Submission, SubmissionHistory,
-                     RefreshToken, PasswordResetToken, RevokedAccessToken, PaperChunk)
+                     RefreshToken, PasswordResetToken, RevokedAccessToken, PaperChunk, NoveltyRun)
 from .parsing import parse_manuscript
 from .schemas import AnalyzeRequest
 from .security import (hash_password, verify_password, make_token, current_user,
@@ -387,9 +387,11 @@ def edit_meta(pid: int, body: MetaIn, u: User = Depends(current_user), db: Sessi
     updates = body.model_dump(exclude_none=True)
     for k, v in updates.items():
         setattr(p, k, v)
-    # Invalidate cached literature when paper metadata changes so searches stay accurate
+    # Invalidate cached literature & novelty runs when paper metadata changes so searches stay accurate
     if updates and p.versions:
-        p.versions[-1].related = None
+        latest_v = p.versions[-1]
+        latest_v.related = None
+        db.execute(delete(NoveltyRun).where(NoveltyRun.version_id == latest_v.id))
     db.commit()
     return paper_out(p, full=True)
 
@@ -456,31 +458,15 @@ def analyze(
     except Exception:
         nov_data = novelty_engine.get_latest_novelty(db, user_id=u.id, paper_id=p.id, version_id=v.id)
 
-    if nov_data:
-        cov = nov_data.get("coverage") or {}
-        rep["novelty_assessment"] = {
-            "classification": nov_data.get("overall_assessment", "insufficient_evidence"),
-            "overall_label": nov_data.get("overall_label", "Insufficient Literature Evidence"),
-            "overall_score": nov_data.get("overall_score"),
-            "confidence": nov_data.get("confidence", "low"),
-            "literature_count": cov.get("relevant_papers_selected", 0),
-            "summary": nov_data.get("summary", ""),
-            "contributions": (nov_data.get("contributions") or [])[:5],
-            "closest_prior_work": (nov_data.get("closest_prior_work") or [])[:5],
-            "recommendations": (nov_data.get("recommendations") or [])[:5],
-            "suggested_contribution_paragraph": nov_data.get("suggested_contribution_paragraph", ""),
-            "coverage": cov,
-        }
-        # Keep single source of truth on the Novelty & Contribution dimension
-        for cat in rep.get("categories") or []:
-            if cat.get("key") == "novelty":
-                cat["confidence"] = nov_data.get("confidence", cat.get("confidence", "low"))
-                if nov_data.get("summary"):
-                    cat["rationale"] = nov_data["summary"]
-                    cat["explanation"] = nov_data["summary"]
-                if nov_data.get("overall_score") is not None and cat.get("score") is not None:
-                    # Anchor category score to unified novelty assessment when supported
-                    cat["score"] = round((cat["score"] + nov_data["overall_score"]) / 2)
+    rep = scoring_engine.reconcile_report_with_novelty(rep, nov_data)
+    sci_st = scientific_embeddings.scientific_status()
+    diag = rep.setdefault("quality_profile", {}).setdefault("ml_diagnostics", {})
+    if sci_st.get("active_model"):
+        diag["active_scientific_model"] = f"{sci_st['active_model']}+{sci_st['active_adapter']}"
+    diag["scientific_runtime"] = sci_st.get("inference_runtime")
+    cov_data = (nov_data or {}).get("coverage") or {}
+    diag["document_embedding_count"] = int(cov_data.get("relevant_papers_selected") or len(related or []))
+    diag["embedding_cache_hits"] = int(sci_st.get("memory_cache_size") or 0)
     v.report = rep
     run_row = AnalysisRun(
         paper_id=p.id,

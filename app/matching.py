@@ -61,6 +61,44 @@ def score_venue(v, paper_terms, hits, titles, readiness, avail):
             "mismatches": gaps, "unchecked": unchecked, "related_titles": titles.get(v["id"], [])[:3]}
 
 
+def semantic_venue_alignment(
+    paper_title: str,
+    paper_abstract: str,
+    venue_works: list[dict],
+    *,
+    db=None,
+) -> dict:
+    """Compute SPECTER2 semantic topic alignment between a manuscript and venue papers.
+
+    Note: Topic similarity is NOT a journal acceptance probability.
+    """
+    if not venue_works or not (paper_title or paper_abstract):
+        return {"used": False, "mean_similarity": None, "compared_works": 0}
+    try:
+        from . import scientific_embeddings
+
+        docs = [{"title": paper_title or "", "abstract": paper_abstract or ""}] + [
+            {"title": w.get("title") or "", "abstract": w.get("abstract") or "", "doi": w.get("doi")}
+            for w in venue_works[:10]
+        ]
+        res = scientific_embeddings.embed_documents(docs, db=db)
+        if not res or res[0].vector is None:
+            return {"used": False, "mean_similarity": None, "compared_works": 0}
+        sims = [
+            max(0.0, scientific_embeddings.cosine_similarity(res[0].vector, r.vector))
+            for r in res[1:]
+            if r.vector is not None
+        ]
+        return {
+            "used": True,
+            "mean_similarity": round(sum(sims) / len(sims), 4) if sims else None,
+            "compared_works": len(sims),
+            "model": f"{res[0].model_name}+{res[0].adapter_name}",
+        }
+    except Exception:
+        return {"used": False, "mean_similarity": None, "compared_works": 0}
+
+
 def fresh(check):
     if not check:
         return None

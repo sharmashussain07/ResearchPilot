@@ -528,13 +528,33 @@ def extract_structured_elements(text: str, sections: dict, abstract: str, title:
     problem_txt = sections.get("problem", "") or " ".join(
         _first_matching_sentence(abstract + " " + intro, r"\b(problem|challenge|gap|limitation|lack|remains|open question)\b", 2)
     )
-    obj_txt = sections.get("objectives", "") or " ".join(
-        _first_matching_sentence(
-            abstract + " " + intro,
-            r"\b(we (propose|present|introduce|develop|investigate|aim|examine)|this (paper|study|work) (proposes|presents|aims|investigates)|objective|aim of)\b",
-            2,
-        )
-    )
+    explicit_obj_pat = r"\b(?:our\s+(?:main\s+|primary\s+|specific\s+)?objectives?|the\s+(?:main\s+|primary\s+)?aim\s+of\s+this|this\s+(?:paper|study|work)\s+aims\s+to|we\s+aim\s+to|research\s+objectives?|specific\s+objectives?|goal\s+of\s+this\s+(?:paper|study|work)|objectives?\s+of\s+this\s+(?:paper|study|work))\b"
+    inferred_obj_pat = r"\b(?:we\s+(?:propose|present|introduce|develop|investigate|examine|evaluate)|this\s+(?:paper|study|work)\s+(?:proposes|presents|investigates|examines))\b"
+    prior_obj_re = re.compile(r"\b(?:previous\s+(?:studies|work|authors)|prior\s+(?:work|studies)|et\s+al\.)\b", re.I)
+    obj_source_text = " ".join([abstract, intro, method[:2500]]).strip()
+
+    if sections.get("objectives"):
+        obj_txt = sections.get("objectives", "")
+        objectives_origin = "extracted"
+    else:
+        explicit_sents = [
+            s for s in _first_matching_sentence(obj_source_text, explicit_obj_pat, 3)
+            if not prior_obj_re.search(s) or re.search(r"\b(?:our|this\s+(?:paper|study|work)|we)\b", s, re.I)
+        ][:2]
+        if explicit_sents:
+            obj_txt = " ".join(explicit_sents)
+            objectives_origin = "extracted"
+        else:
+            inferred_sents = [
+                s for s in _first_matching_sentence(obj_source_text, inferred_obj_pat, 3)
+                if not prior_obj_re.search(s) or re.search(r"\b(?:our|this\s+(?:paper|study|work)|we)\b", s, re.I)
+            ][:2]
+            if inferred_sents:
+                obj_txt = " ".join(inferred_sents)
+                objectives_origin = "inferred"
+            else:
+                obj_txt = ""
+                objectives_origin = "missing"
     rq_list = (
         [s.strip() for s in sections.get("research_questions", "").splitlines() if len(s.strip()) > 15][:5]
         or _first_matching_sentence(text, r"research question|hypothes[ie]s|\bRQ\s?\d", 4)
@@ -580,6 +600,7 @@ def extract_structured_elements(text: str, sections: dict, abstract: str, title:
     return {
         "research_problem": problem_txt.strip()[:600],
         "research_objectives": obj_txt.strip()[:600],
+        "objectives_origin": objectives_origin,
         "research_questions": rq_list,
         "methodology_summary": method.strip()[:600],
         "algorithms_models": algos_seen[:12],
@@ -657,7 +678,7 @@ def parse_manuscript(path: Path, filename: str = "") -> dict:
         "abstract": "extracted" if abstract else "missing",
         "keywords": "extracted" if keywords else "missing",
         "methodology": "extracted" if sections.get("method") else ("inferred" if (structured.get("methodology_summary") or structured.get("algorithms_models")) else "missing"),
-        "objectives": "extracted" if sections.get("objectives") else ("inferred" if structured.get("research_objectives") else "missing"),
+        "objectives": structured.get("objectives_origin") or ("extracted" if sections.get("objectives") else ("inferred" if structured.get("research_objectives") else "missing")),
     }
 
     # Store compact page snippets/lengths in meta (full page text truncated safely for large PDFs)

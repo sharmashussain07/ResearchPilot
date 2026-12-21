@@ -492,26 +492,48 @@ def score_and_filter_works(
     method_vocab = _METHOD_ONLY_TERMS | dynamic_algo_terms
     mine_subject_terms = {t for t in mine_all_domain if t not in method_vocab}
 
-    # Use existing embedding/TF-IDF similarity engine if available
+    # Use SPECTER2 scientific document embeddings when enabled/available, else existing embedding/TF-IDF fallback
     sem_scores: list[float] = [0.0] * len(works)
     sim_engine = "lexical-fallback"
-    if works and mine_profile:
+    if works and (mine_profile or title or abstract):
         try:
-            from . import embeddings
+            from . import embeddings, scientific_embeddings
 
-            work_docs = [
-                f"{w.get('title', '')} {' '.join(w.get('topics') or [])} {w.get('abstract', '')}"
-                for w in works
-            ]
-            vecs, eng = embeddings.embed_texts([mine_profile] + work_docs, db=None)
-            if vecs is not None and len(vecs) == len(works) + 1:
-                mv = vecs[0]
-                sem_scores = [max(0.0, embeddings._cosine_vec(mv, tv)) for tv in vecs[1:]]
-                sim_engine = eng
-            else:
-                mat = embeddings._tfidf_pairwise([mine_profile], work_docs)
-                sem_scores = [max(0.0, float(mat[0, i])) for i in range(len(works))]
-                sim_engine = "tfidf-cosine"
+            used_specter2 = False
+            if config.SCIENTIFIC_EMBEDDINGS_ENABLED and (title or abstract):
+                sci_docs = [{"title": title or "", "abstract": abstract or ""}] + [
+                    {"title": w.get("title") or "", "abstract": w.get("abstract") or "", "doi": w.get("doi")}
+                    for w in works
+                ]
+                sci_res = scientific_embeddings.embed_documents(sci_docs, db=None)
+                if sci_res and sci_res[0].vector is not None:
+                    q_vec = sci_res[0].vector
+                    # SPECTER2 cosine similarities are anisotropic (~0.45-0.60 for unrelated
+                    # scientific papers, ~0.78-0.95 for related papers). Calibrate into [0, 1].
+                    raw_sims = [
+                        scientific_embeddings.cosine_similarity(q_vec, r.vector)
+                        if r.vector is not None
+                        else 0.0
+                        for r in sci_res[1:]
+                    ]
+                    sem_scores = [min(1.0, max(0.0, (s - 0.58) / 0.37)) for s in raw_sims]
+                    sim_engine = f"{sci_res[0].model_name}+{sci_res[0].adapter_name}({sci_res[0].active_runtime})"
+                    used_specter2 = True
+
+            if not used_specter2 and mine_profile:
+                work_docs = [
+                    f"{w.get('title', '')} {' '.join(w.get('topics') or [])} {w.get('abstract', '')}"
+                    for w in works
+                ]
+                vecs, eng = embeddings.embed_texts([mine_profile] + work_docs, db=None)
+                if vecs is not None and len(vecs) == len(works) + 1:
+                    mv = vecs[0]
+                    sem_scores = [max(0.0, embeddings._cosine_vec(mv, tv)) for tv in vecs[1:]]
+                    sim_engine = eng
+                else:
+                    mat = embeddings._tfidf_pairwise([mine_profile], work_docs)
+                    sem_scores = [max(0.0, float(mat[0, i])) for i in range(len(works))]
+                    sim_engine = "tfidf-cosine"
         except Exception as e:
             logger.warning("Semantic scoring fallback triggered: %s", e)
 
@@ -659,9 +681,11 @@ def score_and_filter_works(
     kept.sort(key=lambda x: (-x["relevance_score"], -(x.get("cited_by") or 0)))
     decisions.sort(key=lambda x: -x["relevance_score"])
 
+    accepted_count = sum(1 for d in decisions if d["decision"] == "accepted")
     diagnostics = {
         "total_candidates_after_dedupe": len(works),
         "relevant_count": len(kept),
+        "accepted_count": accepted_count,
         "rejected_count": len(works) - len(kept),
         "manual_review_count": manual_review_count,
         "min_relevance_threshold": threshold,
@@ -748,12 +772,16 @@ def related_for(
         algorithms=algorithms,
         min_relevance=min_relevance,
     )
+    selected_works = relevant_works[:max_items]
     diagnostics["total_retrieved"] = len(collected)
+    diagnostics["duplicates_removed"] = max(0, len(collected) - len(deduped))
+    diagnostics["truncated_count"] = max(0, len(relevant_works) - len(selected_works))
+    diagnostics["filtered_count"] = diagnostics["duplicates_removed"] + diagnostics["rejected_count"]
 
-    sources_used = sorted({s for w in relevant_works for s in (w.get("sources") or [w.get("source", "OpenAlex")])}) or ["OpenAlex"]
+    sources_used = sorted({s for w in selected_works for s in (w.get("sources") or [w.get("source", "OpenAlex")])}) or ["OpenAlex"]
     return {
         "queries": queries,
-        "works": relevant_works[:max_items],
+        "works": selected_works,
         "source": ", ".join(sources_used),
         "source_status": source_status,
         "retrieval_diagnostics": diagnostics,
