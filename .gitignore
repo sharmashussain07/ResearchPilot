@@ -23,8 +23,11 @@ coverage.xml
 
 # Local databases, vector stores & uploaded user manuscripts
 *.db
+*.db*
 *.sqlite
-data/*.db
+*.bak*
+*.log
+data/*.db*
 data/*.sqlite
 data/*.sqlite3
 data/chroma/
@@ -32,8 +35,9 @@ data/uploads/*
 !data/.gitkeep
 !data/uploads/.gitkeep
 
-# IDE & OS artifacts
+# IDE, Node & OS artifacts
 .vscode/
+node_modules/
 .idea/
 .DS_Store
 Thumbs.db

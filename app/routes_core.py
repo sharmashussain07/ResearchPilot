@@ -7,13 +7,13 @@ from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
 from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Request
 from pydantic import BaseModel
-from sqlalchemy import select
+from sqlalchemy import select, delete
 from sqlalchemy.orm import Session
-from . import analysis, llm
+from . import analysis, llm, embeddings, vector_store, novelty as novelty_engine
 from .config import UPLOAD_DIR, MAX_UPLOAD_MB, ALLOWED_EXT
 from .db import get_db
 from .models import (User, Paper, PaperVersion, AnalysisRun, Submission, SubmissionHistory,
-                     RefreshToken, PasswordResetToken, RevokedAccessToken)
+                     RefreshToken, PasswordResetToken, RevokedAccessToken, PaperChunk)
 from .parsing import parse_manuscript
 from .schemas import AnalyzeRequest
 from .security import (hash_password, verify_password, make_token, current_user,
@@ -220,7 +220,9 @@ def delete_me(u: User = Depends(current_user), db: Session = Depends(get_db)):
         db.delete(p)
     for s in db.scalars(select(Submission).where(Submission.user_id == u.id)):
         db.delete(s)
+    db.execute(delete(PaperChunk).where(PaperChunk.user_id == u.id))
     db.delete(u); db.commit()
+    vector_store.delete_user_vectors(user_id=u.id)
     return {"deleted": True}
 
 
@@ -332,6 +334,11 @@ async def upload(file: UploadFile = File(...), u: User = Depends(current_user), 
     if parsed:
         p.title, p.abstract, p.keywords = parsed["title"], parsed["abstract"], parsed["keywords"]
     db.add(p); db.commit()
+    if v.status in ("Ready", "Needs attention") and (v.text or "").strip():
+        try:
+            embeddings.index_manuscript_version(db, user_id=u.id, paper_id=p.id, version=v)
+        except Exception:
+            pass
     return paper_out(p, full=True)
 
 
@@ -347,6 +354,11 @@ async def new_version(pid: int, file: UploadFile = File(...), u: User = Depends(
         p.abstract = parsed["abstract"] or p.abstract
         p.keywords = p.keywords or parsed["keywords"]
     db.commit()
+    if v.status in ("Ready", "Needs attention") and (v.text or "").strip():
+        try:
+            embeddings.index_manuscript_version(db, user_id=u.id, paper_id=p.id, version=v)
+        except Exception:
+            pass
     return paper_out(p, full=True)
 
 
@@ -387,7 +399,9 @@ def delete_paper(pid: int, u: User = Depends(current_user), db: Session = Depend
     p = get_paper(db, u, pid)
     for v in p.versions:
         Path(v.path).unlink(missing_ok=True)
+    db.execute(delete(PaperChunk).where(PaperChunk.paper_id == p.id))
     db.delete(p); db.commit()
+    vector_store.delete_paper_vectors(user_id=u.id, paper_id=p.id)
     return {"deleted": True}
 
 
@@ -431,6 +445,42 @@ def analyze(
         raise HTTPException(409, "The manuscript has not been extracted successfully.")
     related = (v.related or {}).get("works")
     rep = analysis.run(analysis_ctx(p, v), related, mode=target_mode, weights_override=weights_override)
+    try:
+        nov_data = novelty_engine.analyze_paper_novelty(
+            db,
+            paper=p,
+            version=v,
+            use_llm=(target_mode != "rules"),
+            refresh=False,
+        )
+    except Exception:
+        nov_data = novelty_engine.get_latest_novelty(db, user_id=u.id, paper_id=p.id, version_id=v.id)
+
+    if nov_data:
+        cov = nov_data.get("coverage") or {}
+        rep["novelty_assessment"] = {
+            "classification": nov_data.get("overall_assessment", "insufficient_evidence"),
+            "overall_label": nov_data.get("overall_label", "Insufficient Literature Evidence"),
+            "overall_score": nov_data.get("overall_score"),
+            "confidence": nov_data.get("confidence", "low"),
+            "literature_count": cov.get("relevant_papers_selected", 0),
+            "summary": nov_data.get("summary", ""),
+            "contributions": (nov_data.get("contributions") or [])[:5],
+            "closest_prior_work": (nov_data.get("closest_prior_work") or [])[:5],
+            "recommendations": (nov_data.get("recommendations") or [])[:5],
+            "suggested_contribution_paragraph": nov_data.get("suggested_contribution_paragraph", ""),
+            "coverage": cov,
+        }
+        # Keep single source of truth on the Novelty & Contribution dimension
+        for cat in rep.get("categories") or []:
+            if cat.get("key") == "novelty":
+                cat["confidence"] = nov_data.get("confidence", cat.get("confidence", "low"))
+                if nov_data.get("summary"):
+                    cat["rationale"] = nov_data["summary"]
+                    cat["explanation"] = nov_data["summary"]
+                if nov_data.get("overall_score") is not None and cat.get("score") is not None:
+                    # Anchor category score to unified novelty assessment when supported
+                    cat["score"] = round((cat["score"] + nov_data["overall_score"]) / 2)
     v.report = rep
     run_row = AnalysisRun(
         paper_id=p.id,

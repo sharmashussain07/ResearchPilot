@@ -11,12 +11,12 @@ Design:
 import hashlib
 import os
 import numpy as np
-from sqlalchemy import select
+from sqlalchemy import select, delete
 from sqlalchemy.orm import Session
-from .config import DATA_DIR
-from .models import EmbeddingCache
+from .config import DATA_DIR, EMBEDDING_MODEL, EMBEDDING_BATCH_SIZE
+from .models import EmbeddingCache, PaperChunk, PaperVersion
 
-MODEL_NAME = os.getenv("EMBEDDING_MODEL", "sentence-transformers/all-MiniLM-L6-v2")
+MODEL_NAME = os.getenv("EMBEDDING_MODEL", EMBEDDING_MODEL)
 CHROMA_DIR = DATA_DIR / "chroma"
 
 _st_model = None
@@ -344,3 +344,136 @@ def compute_multiaspect_similarity(paper, works: list[dict], db: Session | None 
             "duplicate research, or lack of novelty."
         ),
     }
+
+
+def cosine_similarity(a: np.ndarray | list[float], b: np.ndarray | list[float]) -> float:
+    """Compute cosine similarity between two embedding vectors."""
+    va = np.asarray(a, dtype=np.float32)
+    vb = np.asarray(b, dtype=np.float32)
+    na = float(np.linalg.norm(va))
+    nb = float(np.linalg.norm(vb))
+    if na == 0.0 or nb == 0.0 or va.shape != vb.shape:
+        return 0.0
+    return float(np.dot(va, vb) / (na * nb))
+
+
+def index_manuscript_version(
+    db: Session,
+    *,
+    user_id: int,
+    paper_id: int,
+    version: PaperVersion,
+    model_name: str | None = None,
+    batch_size: int = EMBEDDING_BATCH_SIZE,
+) -> dict:
+    """Chunk, embed, and index a PaperVersion into SQLite + ChromaDB.
+
+    Skips re-indexing when chunks for (version.id, active_engine) are already
+    present and up to date; re-indexes automatically on version or model change.
+    """
+    from .chunking import chunk_manuscript
+    from . import vector_store
+
+    meta = version.meta or {}
+    chunks = chunk_manuscript(
+        user_id=int(user_id),
+        paper_id=int(paper_id),
+        version_id=int(version.id),
+        text=version.text or "",
+        sections=version.sections or {},
+        pages=meta.get("pages_data") or [],
+        section_pages=meta.get("section_pages") or {},
+        section_offsets=meta.get("section_offsets") or {},
+    )
+    if not chunks:
+        return {"indexed": 0, "skipped": True, "engine": engine_status()["embedding_engine"]}
+
+    desired_engine = model_name or engine_status()["embedding_engine"]
+    existing = db.scalars(
+        select(PaperChunk).where(PaperChunk.version_id == int(version.id))
+    ).all()
+    if (
+        existing
+        and len(existing) == len(chunks)
+        and all(r.embedding_model == desired_engine for r in existing)
+        and {r.content_hash for r in existing} == {c.content_hash for c in chunks}
+    ):
+        return {"indexed": len(existing), "skipped": True, "engine": desired_engine}
+
+    db.execute(delete(PaperChunk).where(PaperChunk.version_id == int(version.id)))
+    vector_store.delete_version_vectors(
+        user_id=int(user_id), paper_id=int(paper_id), version_id=int(version.id)
+    )
+
+    all_vectors: list[np.ndarray] = []
+    active_engine = desired_engine
+    step = max(1, int(batch_size))
+    for i in range(0, len(chunks), step):
+        batch = chunks[i : i + step]
+        vecs, eng = embed_texts([c.text for c in batch], db=db, ids=[c.chunk_id for c in batch])
+        active_engine = eng
+        if vecs:
+            all_vectors.extend(vecs)
+
+    if len(all_vectors) != len(chunks):
+        return {"indexed": 0, "skipped": False, "engine": active_engine}
+
+    chunk_dicts: list[dict] = []
+    vec_lists: list[list[float]] = []
+    for ch, vec in zip(chunks, all_vectors):
+        vec_list = [round(float(x), 6) for x in vec.tolist()]
+        db.add(
+            PaperChunk(
+                chunk_id=ch.chunk_id,
+                user_id=int(user_id),
+                paper_id=int(paper_id),
+                version_id=int(version.id),
+                chunk_index=ch.chunk_index,
+                section_name=ch.section_name,
+                page_number=ch.page_number,
+                start_offset=ch.start_offset,
+                end_offset=ch.end_offset,
+                token_count=ch.token_count,
+                content_hash=ch.content_hash,
+                embedding_model=active_engine,
+                vector=vec_list,
+                text=ch.text,
+            )
+        )
+        chunk_dicts.append({**ch.to_metadata(active_engine), "text": ch.text})
+        vec_lists.append(vec_list)
+
+    db.commit()
+    vector_store.upsert_chunk_vectors(chunk_dicts, vec_lists, active_engine)
+    return {"indexed": len(chunks), "skipped": False, "engine": active_engine}
+
+
+def retrieve_similar_chunks(
+    db: Session,
+    *,
+    user_id: int,
+    query: str,
+    paper_id: int | None = None,
+    version_id: int | None = None,
+    section_name: str | None = None,
+    top_k: int = 5,
+) -> tuple[list[dict], str]:
+    """Embed `query` and retrieve top-K chunks strictly isolated to `user_id`."""
+    from . import vector_store
+
+    if user_id is None:
+        raise ValueError("user_id is required for chunk retrieval.")
+    q_vecs, active_engine = embed_texts([query or ""], db=db)
+    if not q_vecs:
+        return [], active_engine
+    hits = vector_store.query_chunk_vectors(
+        user_id=int(user_id),
+        query_vector=q_vecs[0].tolist(),
+        paper_id=paper_id,
+        version_id=version_id,
+        section_name=section_name,
+        embedding_model=active_engine,
+        top_k=top_k,
+        db=db,
+    )
+    return hits, active_engine

@@ -11,6 +11,10 @@ function checkMeta(passed) {
 }
 
 export async function renderPaperView(main, paperId, tab = "report") {
+  if (tab === "novelty") {
+    location.hash = `#/paper/${paperId}/report`;
+    return;
+  }
   main.innerHTML = loadingBox("Loading manuscript…");
   try {
     const p = await api(`/papers/${paperId}`);
@@ -67,6 +71,89 @@ export async function renderPaperView(main, paperId, tab = "report") {
   } catch (err) {
     main.innerHTML = `<div class="wrap mt-8">${noticeBox(esc(err.message), "high", "Paper not found.")} <a class="pill sm mt-2" href="#/papers">Back to My Papers</a></div>`;
   }
+}
+
+function _noveltyBreakdownHtml(r) {
+  const nov = r?.novelty_assessment;
+  if (!nov || typeof nov !== "object") return "";
+  const contribs = nov.contributions || [];
+  const priors = nov.closest_prior_work || [];
+  const recs = nov.recommendations || [];
+  const cov = nov.coverage || {};
+  const confTone = _confTone(nov.confidence);
+
+  return `
+    <div class="panel compact mt-4">
+      <div class="row-between mb-2">
+        <div>
+          <span class="label muted">Evidence-Based Novelty Assessment</span>
+          <div class="small mt-1"><strong>${esc(nov.overall_label || nov.classification || "Assessed")}</strong></div>
+        </div>
+        <div class="row">
+          ${nov.overall_score !== null && nov.overall_score !== undefined ? chip(`Novelty ${nov.overall_score}%`, nov.overall_score >= 70 ? "low" : nov.overall_score >= 50 ? "info" : "cau") : chip("Score n/a", "unk")}
+          ${chip(`Confidence: ${nov.confidence || "low"}`, confTone)}
+        </div>
+      </div>
+      ${nov.summary ? `<p class="xs muted mb-3">${esc(nov.summary)}</p>` : ""}
+
+      ${contribs.length ? `
+        <details class="mt-2">
+          <summary class="xs" style="cursor:pointer"><strong>Extracted Author Contributions (${contribs.length})</strong></summary>
+          <div class="mt-2" style="display:grid;gap:10px">
+            ${contribs.map((c) => `
+              <div style="border-top:1px solid var(--line-soft);padding-top:8px">
+                <div class="row-between">
+                  <span class="xs"><strong>${esc(c.title)}</strong></span>
+                  ${chip(c.classification || "Insufficient evidence", "info")}
+                </div>
+                ${c.quote ? `<div class="ev-quote">&ldquo;${esc(c.quote)}&rdquo; <span class="xs muted">(${esc(c.section || "manuscript")}${c.page_no ? `, p. ${c.page_no}` : ""})</span></div>` : ""}
+                ${c.what_is_new ? `<div class="xs muted">${esc(c.what_is_new)}</div>` : ""}
+              </div>
+            `).join("")}
+          </div>
+        </details>
+      ` : ""}
+
+      ${priors.length ? `
+        <details class="mt-2">
+          <summary class="xs" style="cursor:pointer"><strong>Closest Related Papers &amp; Key Differences (${priors.length})</strong></summary>
+          <div class="tablewrap mt-2">
+            <table class="rp-data-table">
+              <thead><tr><th>Publication</th><th>Year</th><th class="num">Sim.</th><th>Key Differences</th></tr></thead>
+              <tbody>
+                ${priors.map((pw) => `
+                  <tr>
+                    <td class="xs">
+                      ${pw.url ? `<a href="${esc(pw.url)}" target="_blank" rel="noopener"><strong>${esc(pw.title)}</strong> ↗</a>` : `<strong>${esc(pw.title)}</strong>`}
+                      ${pw.doi ? `<div class="mono xs muted">${esc(pw.doi)}</div>` : ""}
+                    </td>
+                    <td class="mono xs">${pw.year ?? "n.d."}</td>
+                    <td class="num mono xs">${Math.round((pw.overall_similarity || 0) * 100)}%</td>
+                    <td class="xs muted">${esc(pw.differences || "—")}</td>
+                  </tr>
+                `).join("")}
+              </tbody>
+            </table>
+          </div>
+          ${cov.disclosure ? `<div class="xs muted mt-2">${esc(cov.disclosure)}</div>` : ""}
+        </details>
+      ` : ""}
+
+      ${(recs.length || nov.suggested_contribution_paragraph) ? `
+        <details class="mt-2">
+          <summary class="xs" style="cursor:pointer"><strong>Novelty Recommendations &amp; Contribution Framing (${recs.length})</strong></summary>
+          <div class="mt-2">
+            ${recs.length ? `
+              <ul class="xs" style="margin:0;padding-left:18px;display:grid;gap:6px">
+                ${recs.map((rc) => `<li><strong>${esc(rc.area || "")}:</strong> ${esc(rc.recommendation || "")}</li>`).join("")}
+              </ul>
+            ` : ""}
+            ${nov.suggested_contribution_paragraph ? `<div class="ev-quote mt-2"><strong>Suggested framing (verified facts):</strong> ${esc(nov.suggested_contribution_paragraph)}</div>` : ""}
+          </div>
+        </details>
+      ` : ""}
+    </div>
+  `;
 }
 
 /* ---------- 1. Evidence-First Readiness Report */
@@ -203,6 +290,7 @@ function renderReport(p, pane, reload) {
                 </tbody>
               </table>
             </div>
+            ${cat.key === "novelty" ? _noveltyBreakdownHtml(r) : ""}
           </div>
         </details>
       `).join("")}

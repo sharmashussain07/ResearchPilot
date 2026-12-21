@@ -42,6 +42,9 @@ def test_security_migration_adds_tables_to_existing_database(tmp_path):
         "scope_evaluations",
         "rate_limit_counters",
         "revoked_access_tokens",
+        "paper_chunks",
+        "ai_usage_logs",
+        "novelty_runs",
     }.issubset(inspector.get_table_names())
     with engine.connect() as connection:
         assert connection.exec_driver_sql(
@@ -49,5 +52,5 @@ def test_security_migration_adds_tables_to_existing_database(tmp_path):
         ).scalar_one() == 17
         assert connection.exec_driver_sql(
             "select version_num from alembic_version"
-        ).scalar_one() == "20261219_03"
+        ).scalar_one() == "20261221_05"
     engine.dispose()

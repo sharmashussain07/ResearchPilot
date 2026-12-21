@@ -3,11 +3,12 @@ from datetime import datetime, timezone, timedelta
 from pydantic import BaseModel
 from sqlalchemy import select
 from sqlalchemy.orm import Session
-from . import scholarly, availability, matching, embeddings, gaps as gap_engine
+from . import scholarly, availability, matching, embeddings, gaps as gap_engine, novelty as novelty_engine
 from .analysis import words
 from .db import get_db
-from .models import User, AvailabilityCheck, ScopeEvaluation
+from .models import User, AvailabilityCheck, ScopeEvaluation, NoveltyRun
 from .routes_core import get_paper
+from .schemas import NoveltyAnalyzeRequest
 from .security import current_user
 from .scope import evaluate as evaluate_scope
 
@@ -252,3 +253,112 @@ def check(body: CheckIn, u: User = Depends(current_user), db: Session = Depends(
     db.add(row)
     db.commit()
     return matching.fresh(row)
+
+
+def _resolve_version(p, version_no: int | None):
+    if version_no is not None:
+        v = next((x for x in p.versions if x.version_no == version_no), None)
+        if not v:
+            raise HTTPException(404, f"Manuscript version v{version_no} not found.")
+        return v
+    return p.versions[-1]
+
+
+@router.post("/papers/{pid}/novelty/analyze")
+def analyze_novelty(
+    pid: int,
+    version: int | None = None,
+    refresh: bool = False,
+    body: NoveltyAnalyzeRequest | None = None,
+    u: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    p = get_paper(db, u, pid)
+    target_vno = body.version if (body and body.version is not None) else version
+    do_refresh = bool((body.refresh if body else False) or refresh)
+    v = _resolve_version(p, target_vno)
+    if v.status not in ("Ready", "Needs attention"):
+        raise HTTPException(409, "The manuscript has not been extracted successfully.")
+    return novelty_engine.analyze_paper_novelty(db, paper=p, version=v, use_llm=True, refresh=do_refresh)
+
+
+@router.post("/papers/{pid}/novelty/refresh")
+def refresh_novelty(
+    pid: int,
+    version: int | None = None,
+    u: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    p = get_paper(db, u, pid)
+    v = _resolve_version(p, version)
+    if v.status not in ("Ready", "Needs attention"):
+        raise HTTPException(409, "The manuscript has not been extracted successfully.")
+    return novelty_engine.analyze_paper_novelty(db, paper=p, version=v, use_llm=True, refresh=True)
+
+
+@router.get("/papers/{pid}/novelty")
+def get_novelty(
+    pid: int,
+    version: int | None = None,
+    u: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    p = get_paper(db, u, pid)
+    v = _resolve_version(p, version)
+    latest = novelty_engine.get_latest_novelty(db, user_id=u.id, paper_id=p.id, version_id=v.id)
+    history = db.scalars(
+        select(NoveltyRun)
+        .where(NoveltyRun.user_id == u.id, NoveltyRun.paper_id == p.id, NoveltyRun.version_id == v.id)
+        .order_by(NoveltyRun.created_at.desc())
+    ).all()
+    if not latest:
+        return {
+            "status": "not_analyzed",
+            "paper_id": p.id,
+            "version_id": v.id,
+            "version_no": v.version_no,
+            "history": [],
+        }
+    return {
+        **latest,
+        "status": "ready",
+        "history": [
+            {
+                "id": h.id,
+                "version_no": h.version_no,
+                "engine": h.engine,
+                "overall_assessment": h.overall_assessment,
+                "overall_score": h.overall_score,
+                "confidence": h.confidence,
+                "created_at": h.created_at.isoformat(),
+            }
+            for h in history[:10]
+        ],
+    }
+
+
+@router.get("/papers/{pid}/novelty/comparisons")
+def get_novelty_comparisons(
+    pid: int,
+    version: int | None = None,
+    u: User = Depends(current_user),
+    db: Session = Depends(get_db),
+):
+    p = get_paper(db, u, pid)
+    v = _resolve_version(p, version)
+    latest = novelty_engine.get_latest_novelty(db, user_id=u.id, paper_id=p.id, version_id=v.id)
+    if not latest:
+        return {
+            "status": "not_analyzed",
+            "paper_id": p.id,
+            "version_id": v.id,
+            "closest_prior_work": [],
+            "coverage": {},
+        }
+    return {
+        "status": "ready",
+        "paper_id": p.id,
+        "version_id": v.id,
+        "closest_prior_work": latest.get("closest_prior_work") or [],
+        "coverage": latest.get("coverage") or {},
+    }

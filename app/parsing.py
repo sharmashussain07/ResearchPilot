@@ -9,14 +9,14 @@ from pathlib import Path
 CANON = [
     ("abstract", r"abstract"),
     ("introduction", r"introduction|background and motivation|motivation"),
-    ("related", r"related work|literature review|review of literature|prior work|background|state of the art"),
+    ("related", r"related work|literature review|literature survey|review of literature|prior work|background|state of the art"),
     ("problem", r"problem statement|problem formulation|problem definition|research problem"),
     ("objectives", r"objectives?|research objectives?|aims and objectives"),
     ("research_questions", r"research questions?|hypotheses?"),
-    ("method", r"method(?:s|ology)?|materials and methods|research methodology|proposed (?:method|approach|framework|system|model)|approach|model description|system design"),
+    ("method", r"method(?:s|ology)?|materials and methods|research methodology|theoretical framework|proposed (?:method|approach|framework|system|model)|approach|model description|system design"),
     ("dataset", r"data ?set(?:s)?|data collection|corpus|participants|materials|data description"),
     ("experimental_setup", r"experimental setup|experiment(?:al)? design|implementation details|evaluation protocol|setup"),
-    ("results", r"results?(?: and discussion)?|experiments?|experimental results|experimental evaluation|evaluation|findings"),
+    ("results", r"results?(?: and discussion)?|experiments?|experimental results|experimental evaluation|empirical results|evaluation|findings"),
     ("discussion", r"discussion|analysis|implications"),
     ("limitations", r"limitations?|threats to validity|constraints"),
     ("conclusion", r"conclusions?(?: and future work)?|concluding remarks|summary(?: and future work)?"),
@@ -86,12 +86,41 @@ def extract_text(path: Path) -> tuple[str, dict, list[dict]]:
     pages: list[dict] = []
 
     if ext == ".pdf":
-        from pypdf import PdfReader
+        raw_pages: list[str] = []
+        pdf_title = ""
+        pdf_author = ""
+        used_fitz = False
+        try:
+            import fitz  # PyMuPDF
 
-        reader = PdfReader(str(path))
-        if reader.is_encrypted:
-            raise ValueError("The PDF is password-protected. Please upload an unlocked copy.")
-        raw_pages = [(p.extract_text() or "").replace("\x00", "") for p in reader.pages]
+            with fitz.open(str(path)) as doc:
+                if doc.needs_pass or doc.is_encrypted:
+                    raise ValueError("The PDF is password-protected. Please upload an unlocked copy.")
+                raw_pages = [(page.get_text("text") or "").replace("\x00", "") for page in doc]
+                doc_meta = doc.metadata or {}
+                pdf_title = str(doc_meta.get("title") or "").strip()
+                pdf_author = str(doc_meta.get("author") or "").strip()
+                used_fitz = True
+                meta["pdf_extractor"] = "pymupdf"
+        except ValueError:
+            raise
+        except Exception:
+            used_fitz = False
+
+        if not used_fitz:
+            from pypdf import PdfReader
+
+            reader = PdfReader(str(path))
+            if reader.is_encrypted:
+                raise ValueError("The PDF is password-protected. Please upload an unlocked copy.")
+            raw_pages = [(p.extract_text() or "").replace("\x00", "") for p in reader.pages]
+            info = reader.metadata
+            if info and info.title:
+                pdf_title = str(info.title).strip()
+            if info and getattr(info, "author", None):
+                pdf_author = str(info.author).strip()
+            meta["pdf_extractor"] = "pypdf"
+
         # Multi-column heuristic check: if many lines are very short or have wide column gaps, try layout mode if cleaner
         if raw_pages and any("   " in ln for ln in raw_pages[0].splitlines()[:20]):
             meta["multi_column_hint"] = True
@@ -99,9 +128,10 @@ def extract_text(path: Path) -> tuple[str, dict, list[dict]]:
         for idx, pt in enumerate(raw_pages, start=1):
             pages.append({"page_no": idx, "text": pt})
         text = "\n".join(raw_pages)
-        info = reader.metadata
-        if info and info.title:
-            meta["doc_title"] = str(info.title).strip()
+        if pdf_title:
+            meta["doc_title"] = pdf_title
+        if pdf_author:
+            meta["doc_author"] = pdf_author
         words_total = len(text.split())
         if words_total < 150 and len(raw_pages) > 0:
             # Optional OCR fallback when pytesseract + pdf2image are installed
@@ -144,6 +174,8 @@ def extract_text(path: Path) -> tuple[str, dict, list[dict]]:
         meta["tables"] = len(doc.tables)
         if doc.core_properties.title:
             meta["doc_title"] = doc.core_properties.title.strip()
+        if doc.core_properties.author:
+            meta["doc_author"] = doc.core_properties.author.strip()
         if len(text.split()) < 150:
             raise ValueError("Very little readable text was found in the DOCX file.")
     else:
@@ -152,10 +184,18 @@ def extract_text(path: Path) -> tuple[str, dict, list[dict]]:
     return text, meta, pages
 
 
-def split_sections_with_pages(text: str, pages: list[dict]) -> tuple[dict, dict[str, int]]:
-    lines = text.splitlines()
+def split_sections_detailed(text: str, pages: list[dict]) -> tuple[dict, dict[str, int], dict[str, dict[str, int]]]:
+    lines = text.splitlines(keepends=True)
+    # Compute cumulative character start offset of each line in `text`
+    line_starts: list[int] = []
+    pos = 0
+    for raw_ln in lines:
+        line_starts.append(pos)
+        pos += len(raw_ln)
+
     marks = []  # (line_idx, key, heading_text)
-    for i, ln in enumerate(lines):
+    for i, raw_ln in enumerate(lines):
+        ln = raw_ln.rstrip("\r\n")
         if len(ln) > 70:
             continue
         m = HEAD_RE.match(ln)
@@ -166,15 +206,58 @@ def split_sections_with_pages(text: str, pages: list[dict]) -> tuple[dict, dict[
 
     sections: dict[str, str] = {}
     section_pages: dict[str, int] = {}
+    section_offsets: dict[str, dict[str, int]] = {}
     for n, (i, key, heading) in enumerate(marks):
         end = marks[n + 1][0] if n + 1 < len(marks) else len(lines)
-        body = "\n".join(lines[i + 1 : end]).strip()
+        body_raw = "".join(lines[i + 1 : end])
+        body = body_raw.strip()
         if key not in sections or len(body) > len(sections[key]):
             sections[key] = body
+            start_char = line_starts[i + 1] if i + 1 < len(line_starts) else len(text)
+            end_char = line_starts[end] if end < len(line_starts) else len(text)
+            section_offsets[key] = {"start": start_char, "end": max(start_char, end_char)}
             pg = find_page_for_quote(heading + " " + body[:80], pages) or find_page_for_quote(body[:90], pages)
             if pg:
                 section_pages[key] = pg
+    return sections, section_pages, section_offsets
+
+
+def split_sections_with_pages(text: str, pages: list[dict]) -> tuple[dict, dict[str, int]]:
+    sections, section_pages, _ = split_sections_detailed(text, pages)
     return sections, section_pages
+
+
+def find_authors(text: str, meta: dict | None = None, pages: list[dict] | None = None) -> list[str]:
+    """Extract plausible author names from document metadata or page-1 header block (never fabricates)."""
+    authors: list[str] = []
+    doc_author = ((meta or {}).get("doc_author") or "").strip()
+    if doc_author and not _INVALID_TITLE_PAT.search(doc_author) and "@" not in doc_author:
+        for part in re.split(r"[;,|]|\band\b", doc_author):
+            cleaned = re.sub(r"\s+", " ", part).strip(" .*†‡0123456789")
+            if 3 <= len(cleaned) <= 60 and len(cleaned.split()) >= 2:
+                authors.append(cleaned)
+    if authors:
+        return authors[:12]
+
+    first_page = (pages[0].get("text", "") if pages else "") or (text or "")[:3000]
+    for raw_ln in first_page.splitlines()[:25]:
+        ln = re.sub(r"\s+", " ", raw_ln).strip()
+        if not ln:
+            continue
+        if re.match(r"^(?:abstract|keywords?|key\s*words|index\s*terms|(?:1|I)[.)]?\s+introduction)\b", ln, re.I):
+            break
+        if _BOILERPLATE_LINE_PAT.search(ln) or _AFFILIATION_LINE_PAT.search(ln):
+            continue
+        # Look for comma/semicolon-separated short name-like spans
+        if "," in ln or " and " in ln.lower():
+            parts = [re.sub(r"[\d*†‡]+$", "", p).strip(" .") for p in re.split(r"[,;]|\band\b", ln)]
+            name_like = [
+                p for p in parts
+                if 4 <= len(p) <= 45 and 2 <= len(p.split()) <= 4 and all(w[0].isupper() for w in p.split() if w and w[0].isalpha())
+            ]
+            if len(name_like) >= 2:
+                return name_like[:12]
+    return []
 
 
 def split_sections(text: str) -> dict:
@@ -541,10 +624,11 @@ def parse_references(sections: dict) -> list[dict]:
 
 def parse_manuscript(path: Path, filename: str = "") -> dict:
     text, meta, pages = extract_text(path)
-    sections, section_pages = split_sections_with_pages(text, pages)
+    sections, section_pages, section_offsets = split_sections_detailed(text, pages)
     abstract = find_abstract(text, sections)
     keywords = find_keywords(text)
     title, title_source = find_title_with_source(text, meta, pages=pages, filename=filename or path.name)
+    authors = find_authors(text, meta=meta, pages=pages)
     refs = parse_references(sections)
     structured = extract_structured_elements(text, sections, abstract, title=title, keywords=keywords)
 
@@ -589,6 +673,8 @@ def parse_manuscript(path: Path, filename: str = "") -> dict:
             "extraction_status": extraction_status,
             "field_status": field_status,
             "section_pages": section_pages,
+            "section_offsets": section_offsets,
+            "authors": authors,
             "structured": structured,
             "pages_data": page_store,
         },
@@ -596,5 +682,6 @@ def parse_manuscript(path: Path, filename: str = "") -> dict:
         "abstract": abstract,
         "keywords": keywords,
         "title": title,
+        "authors": authors,
         "references": refs,
     }

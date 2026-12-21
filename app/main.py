@@ -23,7 +23,7 @@ def verify_database_migration():
         version = connection.execute(text(
             "select version_num from alembic_version"
         )).scalar()
-        if version != "20261219_03":
+        if version != "20261221_05":
             raise RuntimeError(
                 "The database is unmigrated. Run `python -m alembic upgrade head` "
                 "before starting ResearchPilot."

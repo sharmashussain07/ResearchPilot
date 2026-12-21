@@ -58,6 +58,7 @@ class ScholarlyError(Exception):
 
 def source_capabilities() -> dict:
     return {
+        "openalex_api_key_configured": bool(config.OPENALEX_API_KEY),
         "openalex_mailto_configured": bool(config.OPENALEX_MAILTO),
         "semantic_scholar_key_configured": bool(config.SEMANTIC_SCHOLAR_API_KEY),
         "crossref_enabled": True,
@@ -66,7 +67,8 @@ def source_capabilities() -> dict:
 
 def _cached_get(url: str, params: dict | None = None, headers: dict | None = None, timeout: int = 18, retries: int = 1):
     params = params or {}
-    key = url + "?" + "&".join(f"{k}={params[k]}" for k in sorted(params))
+    # Exclude secret credentials from in-memory cache keys
+    key = url + "?" + "&".join(f"{k}={params[k]}" for k in sorted(params) if k != "api_key")
     hit = _cache.get(key)
     if hit and time.time() - hit[0] < TTL:
         return hit[1]
@@ -99,6 +101,14 @@ def _cached_get(url: str, params: dict | None = None, headers: dict | None = Non
 
 def _get(path, params):
     p = dict(params)
+    if config.OPENALEX_API_KEY:
+        p["api_key"] = config.OPENALEX_API_KEY
+        try:
+            return _cached_get(OPENALEX_BASE + path, p, retries=1)
+        except ScholarlyError:
+            # Fall back to polite-pool mailto if the configured API key is rejected (e.g. 401)
+            logger.warning("OpenAlex request with OPENALEX_API_KEY failed; falling back to polite-pool mailto.")
+            p.pop("api_key", None)
     if config.OPENALEX_MAILTO:
         p["mailto"] = config.OPENALEX_MAILTO
     return _cached_get(OPENALEX_BASE + path, p, retries=1)

@@ -10,6 +10,7 @@ Every check and finding is grounded in the manuscript text:
 import re
 from datetime import datetime, timezone
 from . import config, llm
+from .evidence import evaluate_pattern_evidence
 from .parsing import find_page_for_quote, verify_quote_in_text, extract_structured_elements
 from .schemas import (
     AnalysisReport,
@@ -121,7 +122,26 @@ def _make_check(
     section: str | None = None,
     pages: list[dict] | None = None,
     confidence: str = "medium",
+    evidence_status: str | None = None,
+    credit: float | None = None,
 ) -> CheckItem:
+    if evidence_status is None:
+        if passed is None:
+            evidence_status = "Not applicable"
+        elif passed:
+            evidence_status = "Supported"
+        else:
+            evidence_status = "Insufficient evidence"
+    if credit is None:
+        if passed is None:
+            credit = None
+        elif evidence_status == "Partially supported":
+            credit = 0.5
+        elif passed:
+            credit = 1.0
+        else:
+            credit = 0.0
+
     page_nums: list[int] = []
     findings: list[EvidenceFinding] = []
     for ev in evidence:
@@ -130,12 +150,13 @@ def _make_check(
             page_nums.append(pg)
         findings.append(
             EvidenceFinding(
-                description=label if passed else f"Observed signal related to: {label}",
+                description=label if passed else f"{evidence_status}: {label}",
                 section=section,
                 quote=ev,
                 page_no=pg,
                 verified=bool(passed is not None and ev),
                 confidence=confidence,  # type: ignore[arg-type]
+                evidence_status=evidence_status,  # type: ignore[arg-type]
                 recommendation="" if passed else advice,
             )
         )
@@ -148,6 +169,7 @@ def _make_check(
                 page_no=None,
                 verified=False,
                 confidence="low",
+                evidence_status=evidence_status,  # type: ignore[arg-type]
                 recommendation=advice,
             )
         )
@@ -162,13 +184,50 @@ def _make_check(
         page_numbers=sorted(page_nums),
         verified=True if (passed and evidence) else (False if passed is False else None),
         confidence=confidence,  # type: ignore[arg-type]
+        evidence_status=evidence_status,  # type: ignore[arg-type]
+        credit=credit,
         findings=findings,
     )
 
 
+def _ctx_check(
+    cid: str,
+    label: str,
+    text: str,
+    pattern: str,
+    advice: str,
+    weight: int = 1,
+    section: str | None = None,
+    pages: list[dict] | None = None,
+    allow_weak_signal: bool = True,
+    contradictions_out: list[dict] | None = None,
+) -> CheckItem:
+    res = evaluate_pattern_evidence(text, pattern, allow_weak_signal=allow_weak_signal)
+    if res.get("contradiction") and contradictions_out is not None:
+        contradictions_out.append({
+            "check_id": cid,
+            "check_label": label,
+            "section": section,
+            **res["contradiction"],
+        })
+    conf = "high" if res["status"] == "Supported" else ("low" if res["status"] == "Insufficient evidence" else "medium")
+    return _make_check(
+        cid,
+        label,
+        res["passed"],
+        res["evidence"],
+        advice,
+        weight,
+        section,
+        pages,
+        confidence=conf,
+        evidence_status=res["status"],
+        credit=res["credit"],
+    )
+
+
 def _pat_check(cid, label, text, pattern, advice, weight=1, section=None, min_hits=1, pages=None):
-    ev = hit(text, pattern, limit=max(2, min_hits))
-    return _make_check(cid, label, len(ev) >= min_hits, ev, advice, weight, section, pages, confidence="medium")
+    return _ctx_check(cid, label, text, pattern, advice, weight=weight, section=section, pages=pages)
 
 
 def _build_structured(ctx: dict) -> StructuredUnderstanding:
@@ -223,7 +282,7 @@ def _build_dimensions_from_categories(categories: list[CategoryReport], sec: dic
         scored = [k for k in chks if k.passed is not None]
         if not scored:
             return None, chks
-        got = sum(k.weight for k in scored if k.passed)
+        got = sum(k.weight * (k.credit if k.credit is not None else (1.0 if k.passed else 0.0)) for k in scored)
         pos = sum(k.weight for k in scored)
         return (round(100 * got / pos) if pos else None), chks
 
@@ -232,8 +291,8 @@ def _build_dimensions_from_categories(categories: list[CategoryReport], sec: dic
         ("novelty_contribution", "Novelty and contribution", "novelty", None),
         ("literature_review", "Literature review quality", "literature", None),
         ("methodology_quality", "Methodology quality", "methodology", {"method_sec", "data", "repro", "assumptions"}),
-        ("experimental_design", "Experimental design", "methodology", {"baselines", "data", "repro"}),
-        ("results_discussion", "Results and discussion", "experiments", None),
+        ("experimental_design", "Experimental design", "experiments", {"baselines", "ablation", "cross_val", "external_val", "repeated_runs"}),
+        ("results_discussion", "Results and discussion", "experiments", {"results_sec", "metrics", "stats_sig", "variance", "confidence_intervals", "limits", "figs"}),
         ("structure_writing", "Structure and academic writing", "structure", {"core", "align", "length"}),
         ("formatting_references", "Formatting and references", "structure", {"keywords", "refstyle"}),
     ]
@@ -268,6 +327,192 @@ def _build_dimensions_from_categories(categories: list[CategoryReport], sec: dic
     return out
 
 
+_FORMATTING_CHECK_IDS = {"keywords", "refstyle", "figs", "length"}
+
+_WHY_IT_MATTERS = {
+    "abstract_len": "A concise, complete abstract helps reviewers and indexing services grasp the problem, method, and findings.",
+    "problem": "Without an explicit problem statement, the motivation and significance of the study remain unclear.",
+    "objective": "Clear research objectives define what the manuscript sets out to establish or build.",
+    "rq": "Explicit research questions or hypotheses anchor the evaluation and prevent post-hoc framing.",
+    "intro": "An Introduction situates the work and guides readers into the research context.",
+    "contribution": "Reviewers need concrete, verifiable contribution claims to judge scholarly value.",
+    "differentiation": "Explicit comparison against closest prior work demonstrates awareness of the state of the art.",
+    "novelty_evidence": "Contribution claims without supporting theoretical or empirical evidence appear unsubstantiated.",
+    "lit_coverage_novelty": "Evaluating novelty without retrieved literature limits confidence in positioning.",
+    "method_sec": "A dedicated Methodology section is essential for evaluating validity and reproducibility.",
+    "data": "Transparent description of data, participants, or corpus is required to assess bias and generalizability.",
+    "repro": "Missing hyperparameters, protocols, or software details prevent independent reproduction.",
+    "assumptions": "Stating assumptions and scope clarifies the boundary conditions under which findings hold.",
+    "results_sec": "A Results section is required to inspect empirical outcomes directly.",
+    "baselines": "Without baseline comparisons, claimed improvements cannot be contextualized.",
+    "metrics": "Clearly defined evaluation metrics ensure quantitative claims are interpretable.",
+    "stats_sig": "Missing statistical significance testing prevents distinguishing real effects from random variation.",
+    "variance": "Reporting point estimates without variance or dispersion hides measurement uncertainty.",
+    "repeated_runs": "Single-run results can reflect lucky initialization or sampling rather than reliable performance.",
+    "cross_val": "Cross-validation reduces overfitting risk on limited datasets.",
+    "confidence_intervals": "Confidence intervals quantify the precision of reported effect estimates.",
+    "external_val": "External or out-of-distribution validation tests whether findings generalize beyond the training source.",
+    "ablation": "Without ablation or sensitivity analysis, it is unclear which components drive reported gains.",
+    "limits": "Explicitly discussing limitations demonstrates scientific rigor and balanced interpretation.",
+    "rel_sec": "A dedicated Related Work section establishes scholarly context and research positioning.",
+    "ref_count": "Sufficient reference coverage grounds the work in relevant foundational and current literature.",
+    "recent": "Citing recent developments ensures the study engages with current state of the art.",
+    "intext": "In-text citations substantiate background claims and attribute prior work accurately.",
+    "critical_cmp": "Critical comparison synthesizes prior work rather than merely listing citations.",
+}
+
+
+def _detect_paper_profile(text: str, sec: dict, abstract: str) -> dict:
+    """Detect whether manuscript is empirical/experimental, theoretical/conceptual, or review/survey."""
+    low = (text or "").lower()
+    has_exp_signals = bool(
+        sec.get("experimental_setup")
+        or sec.get("dataset")
+        or re.search(
+            r"\b(?:dataset|benchmark|training|epoch|accuracy|f1|auroc|rmse|mae|participants|cohort|clinical trial|"
+            r"cross-validation|ablation|baseline|table\s+\d+|p\s*[<=>]\s*0?\.\d+)\b",
+            low,
+        )
+    )
+    is_review = bool(
+        re.search(r"\b(?:systematic review|scoping review|literature review|survey of|meta-analysis|prisma)\b", (abstract + " " + text[:2500]).lower())
+        and not sec.get("experimental_setup")
+    )
+    is_theoretical = bool(
+        re.search(r"\b(?:theorem|lemma|proof|corollary|conceptual framework|theoretical analysis|position paper)\b", low)
+        and not has_exp_signals
+    )
+    return {
+        "is_empirical": has_exp_signals and not is_review,
+        "is_non_experimental": is_review or is_theoretical or not has_exp_signals,
+        "is_review": is_review,
+        "is_theoretical": is_theoretical,
+    }
+
+
+def _build_priority_fixes(categories: list[CategoryReport], contradictions: list[dict]) -> list[PriorityFix]:
+    """Rank critical scientific/methodological weaknesses above formatting items."""
+    items: list[tuple[int, PriorityFix]] = []
+    for cat in categories:
+        for c in cat.checks:
+            if c.passed is not False:
+                continue
+            is_contradicted = c.evidence_status == "Contradicted"
+            is_fmt = c.id in _FORMATTING_CHECK_IDS
+            if is_contradicted:
+                prio = "critical"
+                rank = 0
+            elif not is_fmt and c.weight >= 2:
+                prio = "high"
+                rank = 1
+            elif not is_fmt:
+                prio = "medium"
+                rank = 2
+            else:
+                prio = "low"
+                rank = 3
+
+            ev_str = c.evidence[0] if c.evidence else "No supporting passage located in the manuscript."
+            weakness = (
+                f"Contradicted or unperformed: {c.label}"
+                if is_contradicted
+                else f"Missing or insufficient evidence: {c.label}"
+            )
+            items.append(
+                (
+                    rank * 10 - c.weight,
+                    PriorityFix(
+                        category=cat.label,
+                        check=c.label,
+                        advice=c.advice,
+                        section=c.section,
+                        page_no=c.page_numbers[0] if c.page_numbers else None,
+                        weakness=weakness,
+                        evidence=ev_str,
+                        why_it_matters=_WHY_IT_MATTERS.get(c.id, "Addressing this gap strengthens evaluation rigor."),
+                        priority=prio,  # type: ignore[arg-type]
+                    ),
+                )
+            )
+    items.sort(key=lambda x: x[0])
+    return [pf for _, pf in items[:10]]
+
+
+def _compute_quality_profile(
+    categories: list[CategoryReport],
+    coverage: int,
+    overall: int | None,
+    contradictions: list[dict],
+    related: list | None,
+) -> dict:
+    """Distinguish manuscript completeness, scientific rigor, contribution, and readiness."""
+    cat_map = {c.key: c for c in categories}
+    struct_s = cat_map["structure"].score if "structure" in cat_map else None
+    prob_s = cat_map["problem"].score if "problem" in cat_map else None
+    meth_s = cat_map["methodology"].score if "methodology" in cat_map else None
+    exp_s = cat_map["experiments"].score if "experiments" in cat_map else None
+    nov_s = cat_map["novelty"].score if "novelty" in cat_map else None
+    lit_s = cat_map["literature"].score if "literature" in cat_map else None
+
+    comp_vals = [x for x in (struct_s, prob_s) if x is not None]
+    rigor_vals = [x for x in (meth_s, exp_s) if x is not None]
+    contrib_vals = [x for x in (nov_s, lit_s) if x is not None]
+
+    all_checks = [c for cat in categories for c in cat.checks if c.passed is not None]
+    supported_cnt = sum(1 for c in all_checks if c.evidence_status == "Supported")
+    partial_cnt = sum(1 for c in all_checks if c.evidence_status == "Partially supported")
+    contradicted_cnt = len(contradictions)
+    ev_quality = round(100 * (supported_cnt + 0.5 * partial_cnt) / max(1, len(all_checks))) if all_checks else None
+
+    conf = "high" if (coverage >= 85 and related and contradicted_cnt == 0) else ("medium" if coverage >= 60 else "low")
+    return {
+        "manuscript_completeness": round(sum(comp_vals) / len(comp_vals)) if comp_vals else None,
+        "scientific_rigor": round(sum(rigor_vals) / len(rigor_vals)) if rigor_vals else None,
+        "research_contribution": round(sum(contrib_vals) / len(contrib_vals)) if contrib_vals else None,
+        "evidence_quality": ev_quality,
+        "publication_readiness": overall,
+        "assessment_confidence": conf,
+        "contradictions_detected": contradicted_cnt,
+        "note": "Well-structured writing (completeness) does not substitute for empirical/methodological rigor.",
+    }
+
+
+def _assess_novelty(body: str, nov_checks: list[CheckItem], related: list | None) -> dict:
+    contrib_ok = any(c.id == "contribution" and c.passed for c in nov_checks)
+    diff_ok = any(c.id == "differentiation" and c.passed for c in nov_checks)
+    ev_ok = any(c.id == "novelty_evidence" and c.passed for c in nov_checks)
+    low = (body or "").lower()
+
+    if not related:
+        classification = "insufficient_evidence"
+        confidence = "low"
+        summary = "Relevant external literature was not retrieved; novelty cannot be reliably positioned."
+    elif contrib_ok and diff_ok and ev_ok:
+        if re.search(r"\b(?:new (?:architecture|algorithm|method|framework|formulation|theorem)|methodological innovation)\b", low):
+            classification = "methodological_innovation"
+        elif re.search(r"\b(?:first (?:to|study|application)|new application|apply|applied to)\b", low):
+            classification = "new_application"
+        else:
+            classification = "incremental_improvement"
+        confidence = "medium"
+        summary = f"Contribution claims and differentiation are supported against {len(related)} retrieved papers."
+    elif contrib_ok or diff_ok:
+        classification = "incremental_improvement" if diff_ok else "established_methods"
+        confidence = "low"
+        summary = "Contribution or differentiation is partially stated, but supporting evidence or literature positioning is incomplete."
+    else:
+        classification = "insufficient_evidence"
+        confidence = "low"
+        summary = "No clear differentiation from prior work or substantiated contribution claims were found."
+
+    return {
+        "classification": classification,
+        "confidence": confidence,
+        "literature_count": len(related or []),
+        "summary": summary,
+    }
+
+
 def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | None = None) -> AnalysisReport:
     text = ctx.get("text") or ""
     sec = ctx.get("sections") or {}
@@ -280,6 +525,8 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
     intro = sec.get("introduction", "") or body[:4000]
     nwords = len(text.split())
     year = datetime.now().year
+    profile = _detect_paper_profile(text, sec, abstract)
+    contradictions: list[dict] = []
     cats: dict[str, list[CheckItem]] = {}
 
     # --- Problem and clarity
@@ -292,23 +539,23 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
             "Add or tighten the abstract to 150–250 words covering problem, method, and key result.",
             2, "abstract", pages, confidence="high",
         ),
-        _pat_check(
+        _ctx_check(
             "problem", "Problem or gap is stated", abstract + " " + intro,
             r"\b(problem|challenge|gap|limitation|lack|remains|difficult|however|open question)\b",
             "State the specific problem or gap in the first paragraph of the introduction.",
-            2, "introduction", pages=pages,
+            2, "introduction", pages=pages, contradictions_out=contradictions,
         ),
-        _pat_check(
+        _ctx_check(
             "objective", "Objective or aim is explicit", abstract + " " + intro,
             r"\b(we (propose|present|introduce|develop|investigate|study|aim|examine)|this (paper|study|work|article) (proposes|presents|aims|investigates|examines|introduces)|objective|aim of)\b",
             "Add one sentence beginning 'In this paper we…' that names the objective.",
-            2, "introduction", pages=pages,
+            2, "introduction", pages=pages, contradictions_out=contradictions,
         ),
-        _pat_check(
+        _ctx_check(
             "rq", "Research question or hypothesis is named", body,
             r"research question|hypothes[ie]s|\bRQ\s?\d",
             "Name your research questions or hypotheses explicitly.",
-            1, "introduction", pages=pages,
+            1, "introduction", pages=pages, contradictions_out=contradictions,
         ),
         _make_check(
             "intro", "Introduction section detected", "introduction" in sec,
@@ -316,109 +563,161 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
         ),
     ]
 
-    # --- Novelty
+    # --- Novelty (never uses low lexical overlap as proof of originality)
     nov = [
-        _pat_check(
+        _ctx_check(
             "contribution", "Contributions are stated", body,
             r"(our|main|key|major|primary) contributions?|contributions? of this|we (make|summari[sz]e|claim)|\bnovel\b|first (to|study|work)|to the best of our knowledge",
             "List 2–4 concrete contributions at the end of the introduction.",
-            2, "introduction", pages=pages,
+            2, "introduction", pages=pages, contradictions_out=contradictions,
         ),
-        _pat_check(
+        _ctx_check(
             "differentiation", "Differences from prior work are stated", body,
-            r"unlike|in contrast to|differs? from|compared (to|with) (prior|previous|existing)|existing (methods|approaches|work|studies)|previous (work|studies)",
+            r"unlike|in contrast to|differs? from|compared (to|with) (prior|previous|existing)|distinguish(?:es)? (?:our|this) (?:work|approach|method)",
             "Say explicitly how this work differs from the closest prior papers.",
-            2, "related", pages=pages,
+            2, "related", pages=pages, contradictions_out=contradictions,
+        ),
+        _ctx_check(
+            "novelty_evidence", "Contribution claims are backed by theoretical or empirical evidence", body,
+            r"(?:theorem|proof|empirical(?:ly)?|ablation|outperform|gain of|improves? over|demonstrates? that (?:our|the proposed))",
+            "Back each contribution claim with specific theoretical or empirical evidence.",
+            2, "results", pages=pages, allow_weak_signal=False, contradictions_out=contradictions,
         ),
     ]
     if related:
-        mine = words((ctx.get("title") or "") + " " + abstract)
-        best, best_p = 0.0, None
-        for p in related:
-            theirs = words(p["title"] + " " + p.get("abstract", ""))
-            j = len(mine & theirs) / max(1, len(mine | theirs))
-            if j > best:
-                best, best_p = j, p
         nov.append(
             _make_check(
-                "overlap", "No retrieved paper has very high lexical overlap", best < 0.45,
-                [f"Closest retrieved paper: “{best_p['title']}” (word overlap {best:.0%})."] if best_p else [],
-                "Read the closest papers and state precisely what you add. Lexical overlap is not proof of prior work.",
-                1, "related", pages, confidence="low",
+                "lit_coverage_novelty", "Positioned against retrieved related literature", True,
+                [f"Evaluated against {len(related)} retrieved external works; novelty depends on explicit differentiation rather than lexical overlap."],
+                "Compare your methodology and findings directly against the closest retrieved works.",
+                1, "related", pages, confidence="medium", evidence_status="Supported", credit=1.0,
             )
         )
     else:
         nov.append(
             _make_check(
-                "overlap", "Comparison with retrieved related work", None, [],
-                "Run the literature search to compare against related papers.",
-                1, "related", pages, confidence="low",
+                "lit_coverage_novelty", "Positioned against retrieved related literature", None, [],
+                "Run external literature retrieval to ground novelty positioning; confidence is limited without it.",
+                1, "related", pages, confidence="low", evidence_status="Insufficient evidence", credit=None,
             )
         )
     cats["novelty"] = nov
+    novelty_assessment = _assess_novelty(body, nov, related)
 
     # --- Methodology
     cats["methodology"] = [
         _make_check("method_sec", "Method section detected", "method" in sec, [], "Add a Method/Methodology section.", 2, "method", pages, confidence="high"),
-        _pat_check(
-            "data", "Data or participants are described", body,
-            r"data ?set|corpus|participants|samples?\b|collected|respondents|benchmark data",
+        _ctx_check(
+            "data", "Data, corpus, or study materials are described", body,
+            r"data ?set|corpus|participants|samples?\b|collected|respondents|benchmark data|cohort|materials",
             "Describe the data: source, size, splits, and preprocessing.",
-            2, "method", pages=pages,
+            2, "method", pages=pages, contradictions_out=contradictions,
         ),
-        _pat_check(
-            "baselines", "Baselines or comparators are named", body,
-            r"baseline|compared (with|against|to)|state[- ]of[- ]the[- ]art|benchmark",
-            "Compare against at least one recognised baseline.",
-            2, "results", pages=pages,
-        ),
-        _pat_check(
+        _ctx_check(
             "repro", "Reproducibility details are given", body,
-            r"hyper-?parameter|learning rate|implementation details|code (is )?(publicly )?available|github\.com|open[- ]source|random seed|software version|protocol",
-            "Report hyperparameters, software versions and share code/data if possible.",
-            2, "method", pages=pages,
+            r"hyper-?parameter|learning rate|implementation details|code (is )?(publicly )?available|github\.com|open[- ]source|random seed|software version|protocol|reproducib",
+            "Report hyperparameters, software versions, protocols, and share code/data if possible.",
+            2, "method", pages=pages, contradictions_out=contradictions,
         ),
-        _pat_check(
+        _ctx_check(
             "assumptions", "Assumptions or scope are stated", body,
-            r"assum(e|ption)|we (do not|don't) consider|scope of|out of scope",
+            r"assum(e|ption)|we (do not|don't) consider|scope of|out of scope|boundary condition",
             "State assumptions and what is out of scope.",
-            1, "method", pages=pages,
+            1, "method", pages=pages, contradictions_out=contradictions,
         ),
     ]
 
-    # --- Experiments and results
+    # --- Experiments and results (separated checks; non-experimental papers get Not applicable)
+    is_emp = profile["is_empirical"]
     nfig = len(re.findall(r"\b(?:Table|Fig\.?|Figure)\s*\d+", body))
+
+    def _exp_check(cid: str, label: str, pattern: str, advice: str, weight: int = 1, section: str = "results", allow_weak: bool = False) -> CheckItem:
+        if not is_emp:
+            return _make_check(
+                cid, label, None, [],
+                "Not applicable to non-experimental/theoretical/review methodology.",
+                weight, section, pages, confidence="medium", evidence_status="Not applicable", credit=None,
+            )
+        return _ctx_check(
+            cid, label, body, pattern, advice,
+            weight=weight, section=section, pages=pages, allow_weak_signal=allow_weak, contradictions_out=contradictions,
+        )
+
     cats["experiments"] = [
-        _make_check("results_sec", "Results/Experiments section detected", "results" in sec, [], "Add a Results section.", 2, "results", pages, confidence="high"),
-        _pat_check(
-            "metrics", "Evaluation metrics are named", body,
-            r"accuracy|precision|recall|\bF1\b|\bAUC\b|RMSE|\bMAE\b|BLEU|error rate|effect size|mean (squared|absolute)",
-            "Name the metrics and justify why they fit the task.",
-            2, "results", pages=pages,
+        _make_check(
+            "results_sec", "Results/Experiments section detected",
+            None if not is_emp else ("results" in sec),
+            [], "Add a Results section." if is_emp else "Not applicable to non-experimental research.",
+            2, "results", pages, confidence="high",
+            evidence_status="Not applicable" if not is_emp else ("Supported" if "results" in sec else "Insufficient evidence"),
         ),
-        _pat_check(
-            "stats", "Statistical support or variance is reported", body,
-            r"p\s*[<=>]\s*0?\.\d+|confidence interval|standard deviation|±|\bstd\b|significan|t-test|ANOVA|cross-validation|repeated runs|seeds",
-            "Report variance, confidence intervals or significance tests.",
-            2, "results", pages=pages,
+        _exp_check(
+            "baselines", "Baseline or comparator evaluation performed",
+            r"baseline|compared (with|against|to)|state[- ]of[- ]the[- ]art|benchmark|control group",
+            "Compare against at least one recognised baseline or control condition.",
+            weight=2, section="results", allow_weak=True,
         ),
-        _pat_check(
-            "ablation", "Ablation, sensitivity or comparison analysis", body,
-            r"ablation|sensitivity|outperform|improv(es|ement) over",
-            "Add an ablation or sensitivity analysis.",
-            1, "results", pages=pages,
+        _exp_check(
+            "metrics", "Evaluation metrics are defined and reported",
+            r"accuracy|precision|recall|\bF1\b|\bAUC\b|AUROC|RMSE|\bMAE\b|BLEU|error rate|effect size|mean (squared|absolute)",
+            "Define quantitative evaluation metrics and justify why they fit the task.",
+            weight=2, section="results", allow_weak=True,
         ),
-        _pat_check(
-            "limits", "Limitations are discussed", body,
-            r"limitations?|threats to validity|shortcoming|future work",
-            "Add a limitations paragraph.",
-            1, "limitations", pages=pages,
+        _exp_check(
+            "ablation", "Controlled ablation or sensitivity analysis performed",
+            r"\bablation\b|sensitivity analysis|component removal|without (the )?(proposed|module|component)",
+            "Conduct a controlled ablation or sensitivity study to isolate component contributions.",
+            weight=2, section="results", allow_weak=False,
+        ),
+        _exp_check(
+            "stats_sig", "Statistical significance testing performed",
+            r"p\s*[<=>]\s*0?\.\d+|statistical(?:ly)?\s+(?:test(?:ing|s)?|significan(?:ce|t))|t-test|ANOVA|Wilcoxon|Mann[- ]Whitney|chi[- ]square|hypothesis test",
+            "Perform and report statistical significance tests (e.g., p-values, paired tests) rather than point differences alone.",
+            weight=2, section="results", allow_weak=False,
+        ),
+        _exp_check(
+            "variance", "Variance or dispersion reported (e.g., SD, IQR)",
+            r"standard deviation|±|\bstd\b|\bSD\b|variance|interquartile|IQR|standard error|\bSEM\b",
+            "Report mean and standard deviation / dispersion across runs or folds.",
+            weight=2, section="results", allow_weak=False,
+        ),
+        _exp_check(
+            "repeated_runs", "Repeated independent experimental runs conducted",
+            r"(?:three|five|ten|\d+)\s+(?:independent\s+)?(?:runs|trials|repetitions|random\s+seeds)|repeated\s+(?:experiments|runs|trials)|across\s+\d+\s+seeds",
+            "Run multiple independent trials with distinct random seeds and report aggregate performance.",
+            weight=1, section="results", allow_weak=False,
+        ),
+        _exp_check(
+            "cross_val", "Cross-validation performed",
+            r"(?:\d+-fold|k-fold|stratified|leave-one-out)\s+cross[- ]validation|\bcross[- ]validation\b",
+            "Use k-fold or stratified cross-validation where sample size permits.",
+            weight=1, section="results", allow_weak=False,
+        ),
+        _exp_check(
+            "confidence_intervals", "Confidence intervals reported",
+            r"(?:\d+%\s+)?confidence interval|\b95%\s*CI\b",
+            "Report 95% confidence intervals for primary evaluation metrics.",
+            weight=1, section="results", allow_weak=False,
+        ),
+        _exp_check(
+            "external_val", "External or out-of-distribution validation performed",
+            r"external validation|multi[- ]center|independent cohort|out[- ]of[- ]distribution|held[- ]out dataset",
+            "Validate on an external or independent cohort/dataset to test generalization.",
+            weight=1, section="results", allow_weak=False,
+        ),
+        _ctx_check(
+            "limits", "Limitations are explicitly discussed", body,
+            r"\blimitations?\b|threats to validity|shortcomings?",
+            "Add an explicit Limitations paragraph discussing constraints and threats to validity.",
+            1, "limitations", pages=pages, contradictions_out=contradictions,
         ),
         _make_check(
-            "figs", "Tables/figures are referenced in the text", nfig >= 3,
-            [f"{nfig} table/figure references found."],
+            "figs", "Tables/figures are referenced in the text",
+            None if not is_emp else (nfig >= 2),
+            [f"{nfig} table/figure references found."] if is_emp else [],
             "Reference every table and figure in the text.",
             1, "results", pages, confidence="medium",
+            evidence_status="Not applicable" if not is_emp else ("Supported" if nfig >= 2 else "Insufficient evidence"),
         ),
     ]
 
@@ -430,27 +729,27 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
     authoryear = len(refs) - numeric
     cats["structure"] = [
         _make_check(
-            "core", "Core sections present (abstract, intro, method, results, conclusion)", len(core) >= 5,
+            "core", "Core sections present (abstract, intro, method, results, conclusion)", len(core) >= (4 if not is_emp else 5),
             [f"Found: {', '.join(core) or 'none'}"],
-            "Add the missing sections or use standard headings.",
+            "Add the missing core sections or use standard academic headings.",
             2, None, pages, confidence="high",
         ),
         _make_check(
             "keywords", "Keywords listed", bool(ctx.get("keywords")),
             [", ".join(ctx["keywords"])] if ctx.get("keywords") else [],
-            "Add 4–6 keywords.",
+            "Add 4–6 descriptive keywords.",
             1, "abstract", pages, confidence="high",
         ),
         _make_check(
             "align", "Abstract and conclusion share key terms", None if ov is None else ov >= 0.25,
             [] if ov is None else [f"Term overlap {ov:.0%}."],
-            "Make the conclusion answer what the abstract promised.",
+            "Ensure the conclusion directly answers what the abstract promised.",
             1, "conclusion", pages, confidence="medium",
         ),
         _make_check(
             "refstyle", "Reference style is consistent", None if not refs else (min(numeric, authoryear) <= 0.2 * len(refs)),
             [f"{numeric} numeric, {authoryear} other."] if refs else [],
-            "Use one reference style throughout.",
+            "Use one reference style consistently throughout.",
             1, "references", pages, confidence="medium",
         ),
         _make_check(
@@ -461,31 +760,44 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
         ),
     ]
 
-    # --- Literature review
+    # --- Literature review (adaptive threshold + critical comparison)
     years = [r["year"] for r in refs if r.get("year")]
     recent = sum(1 for y in years if y >= year - 5)
     cites = len(re.findall(r"\[\d+(?:[,\u2013-]\s*\d+)*\]|\([A-Z][A-Za-z-]+(?: et al\.)?,? \d{4}[a-z]?\)", body))
+    min_refs = 25 if profile["is_review"] else (8 if nwords < 3000 else 12)
     cats["literature"] = [
-        _make_check("rel_sec", "Related work / literature review section detected", "related" in sec, [], "Add a Related Work section.", 2, "related", pages, confidence="high"),
-        _make_check("ref_count", "Reference list has at least 15 entries", len(refs) >= 15, [f"{len(refs)} references parsed."], "Broaden the literature base (or fix reference parsing if this looks wrong).", 2, "references", pages, confidence="high"),
+        _make_check("rel_sec", "Related work / literature review section detected", "related" in sec, [], "Add a Related Work / Literature Review section.", 2, "related", pages, confidence="high"),
+        _make_check(
+            "ref_count", f"Reference coverage meets expectation for paper type ({min_refs}+ entries)",
+            len(refs) >= min_refs,
+            [f"{len(refs)} references parsed (target >= {min_refs} for this manuscript type)."],
+            f"Broaden the literature base to at least {min_refs} relevant references (or verify reference parsing).",
+            2, "references", pages, confidence="high",
+        ),
         _make_check(
             "recent", "At least 30% of references are from the last 5 years",
             None if len(years) < 5 else recent / len(years) >= 0.3,
             [f"{recent} of {len(years)} dated references are {year - 5} or later."] if years else [],
-            "Cite recent work in your area.",
+            "Cite recent developments in your area.",
             1, "references", pages, confidence="medium",
         ),
-        _make_check("intext", "In-text citations are used (5+)", cites >= 5, [f"{cites} in-text citations detected."], "Support claims with citations in the text.", 1, "related", pages, confidence="medium"),
+        _make_check("intext", "In-text citations are used (5+)", cites >= 5, [f"{cites} in-text citations detected."], "Support background claims with in-text citations.", 1, "related", pages, confidence="medium"),
+        _ctx_check(
+            "critical_cmp", "Critical comparison and positioning against prior work", sec.get("related", "") or body,
+            r"(?:in contrast to|unlike|whereas|however|limitation of (?:prior|previous|existing)|remains? unresolved|gap in (?:existing|prior)|outperform|trade-?off)",
+            "Critically compare prior studies (strengths, limitations, and positioning) rather than listing citations.",
+            2, "related", pages=pages, contradictions_out=contradictions,
+        ),
     ]
 
-    # --- Scoring
+    # --- Deterministic Weighted Scoring
     categories: list[CategoryReport] = []
     num, den, total_w = 0.0, 0.0, 0.0
     for key, checks in cats.items():
         w = float(weights.get(key, 0))
         total_w += w
         scored = [c for c in checks if c.passed is not None]
-        got = sum(c.weight for c in scored if c.passed)
+        got = sum(c.weight * (c.credit if c.credit is not None else (1.0 if c.passed else 0.0)) for c in scored)
         possible = sum(c.weight for c in scored)
         score = round(100 * got / possible) if possible else None
         if score is not None:
@@ -495,17 +807,18 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
         passed_list = [c.label for c in scored if c.passed]
         unassessed = [c.label for c in checks if c.passed is None]
         rationale = (
-            f"{len(scored) - len(failed)} of {len(scored)} expected elements were found in the text."
+            f"{len(scored) - len(failed)} of {len(scored)} applicable criteria supported ({round(got, 1)}/{possible} weighted points)."
             if scored
             else "Nothing could be assessed."
         )
+        cat_conf = "low" if (key == "novelty" and not related) else ("medium" if unassessed else "high")
         categories.append(
             CategoryReport(
                 key=key,
                 label=LABELS[key],
                 weight=w,
                 score=score,
-                confidence="low" if key == "novelty" else "medium",
+                confidence=cat_conf,  # type: ignore[arg-type]
                 rationale=rationale,
                 explanation=rationale,
                 strengths=passed_list,
@@ -518,13 +831,11 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
             )
         )
 
-    fixes = sorted(
-        [(c, cat.label) for cat in categories for c in cat.checks if c.passed is False],
-        key=lambda x: -x[0].weight,
-    )[:8]
     overall = round(num / den) if den else None
     coverage = round(100 * den / total_w) if total_w else 0
     band = None if overall is None else ("Strong" if overall >= 75 else "Developing" if overall >= 50 else "Needs work")
+    quality_profile = _compute_quality_profile(categories, coverage, overall, contradictions, related)
+    priority_fixes = _build_priority_fixes(categories, contradictions)
 
     return AnalysisReport(
         overall=overall,
@@ -532,17 +843,11 @@ def _run_rules(ctx: dict, related: list | None = None, weights_override: dict | 
         band=band,  # type: ignore[arg-type]
         categories=categories,
         evaluation_dimensions=_build_dimensions_from_categories(categories, sec),
-        priority_fixes=[
-            PriorityFix(
-                category=lab,
-                check=c.label,
-                advice=c.advice,
-                section=c.section,
-                page_no=c.page_numbers[0] if c.page_numbers else None,
-            )
-            for c, lab in fixes
-        ],
+        priority_fixes=priority_fixes,
         structured_understanding=_build_structured(ctx),
+        quality_profile=quality_profile,
+        novelty_assessment=novelty_assessment,
+        contradictions=contradictions,
         weights=weights,
         analysis_version=config.ANALYSIS_VERSION,
         engine="rules-2.0",
@@ -626,6 +931,7 @@ def _apply_llm_overlay(
         else:
             score = None
         verified_ev: list[EvidenceFinding] = []
+        verified_count = 0
         for item in (raw_d.get("evidence") or [])[:6]:
             if not isinstance(item, dict):
                 continue
@@ -637,6 +943,9 @@ def _apply_llm_overlay(
             conf = str(item.get("confidence") or "medium").lower()
             if conf not in ("high", "medium", "low"):
                 conf = "medium"
+            if ok:
+                verified_count += 1
+            ev_status = "Supported" if ok else "Insufficient evidence"
             verified_ev.append(
                 EvidenceFinding(
                     description=desc or "Manuscript observation",
@@ -645,9 +954,15 @@ def _apply_llm_overlay(
                     page_no=pg,
                     verified=ok,
                     confidence=conf if ok else "low",  # type: ignore[arg-type]
+                    evidence_status=ev_status,  # type: ignore[arg-type]
                     recommendation=str(item.get("recommendation") or "").strip(),
                 )
             )
+        # If LLM supplied zero verified quotes, cap its standalone dimension score
+        if score is not None and verified_count == 0:
+            det_dim = next((x.score for x in base.evaluation_dimensions if x.key == key), None)
+            if det_dim is not None:
+                score = min(score, det_dim + 12)
         new_dims.append(
             DimensionEvaluation(
                 key=key,
@@ -662,7 +977,7 @@ def _apply_llm_overlay(
             )
         )
 
-    # Blend LLM dimension scores into the 6 weighted categories cleanly
+    # Blend LLM dimension scores with deterministic evidence rubric (LLM cannot override missing/contradicted evidence)
     dim_map = {d.key: d for d in new_dims}
     cat_to_dims = {
         "problem": ["research_clarity"],
@@ -677,7 +992,27 @@ def _apply_llm_overlay(
     for cat in base.categories:
         linked = [dim_map[k] for k in cat_to_dims.get(cat.key, []) if k in dim_map]
         scores = [d.score for d in linked if d.score is not None]
-        new_score = round(sum(scores) / len(scores)) if scores else cat.score
+        llm_score = round(sum(scores) / len(scores)) if scores else None
+        det_score = cat.score
+
+        has_contradiction = any(c.evidence_status == "Contradicted" for c in cat.checks)
+        has_verified_llm_ev = any(ev.verified for d in linked for ev in d.evidence)
+
+        if llm_score is not None and det_score is not None:
+            llm_w = 0.4 if has_verified_llm_ev else 0.2
+            blended = round((1.0 - llm_w) * det_score + llm_w * llm_score)
+            if has_contradiction:
+                blended = min(blended, det_score + 5, 60)
+            elif det_score < 50:
+                blended = min(blended, det_score + 12, 62)
+            elif not has_verified_llm_ev:
+                blended = min(blended, det_score + 10)
+            new_score = max(0, min(100, blended))
+        elif llm_score is not None:
+            new_score = min(llm_score, 65) if not has_verified_llm_ev else llm_score
+        else:
+            new_score = det_score
+
         w = float(base.weights.get(cat.key, cat.weight))
         total_w += w
         if new_score is not None:
@@ -685,8 +1020,12 @@ def _apply_llm_overlay(
             den += w
         expl = " ".join(d.explanation for d in linked if d.explanation) or cat.explanation
         strengths = [s for d in linked for s in d.strengths] or cat.strengths
-        weaknesses = [w_ for d in linked for w_ in d.weaknesses] or cat.weaknesses
-        recs = [r_ for d in linked for r_ in d.recommendations] or cat.recommendations
+        weaknesses = list(dict.fromkeys(
+            [c.label for c in cat.checks if c.passed is False] + [w_ for d in linked for w_ in d.weaknesses]
+        ))
+        recs = list(dict.fromkeys(
+            [c.advice for c in cat.checks if c.passed is False and c.advice] + [r_ for d in linked for r_ in d.recommendations]
+        ))
         missing_i = [m for d in linked for m in d.missing_information] or cat.missing_info
         updated_cats.append(
             cat.model_copy(
@@ -695,10 +1034,10 @@ def _apply_llm_overlay(
                     "explanation": expl,
                     "rationale": expl[:280],
                     "strengths": strengths[:6],
-                    "weaknesses": weaknesses[:6],
+                    "weaknesses": weaknesses[:8],
                     "missing_info": missing_i[:6],
-                    "recommendations": recs[:6],
-                    "confidence": "medium",
+                    "recommendations": recs[:8],
+                    "confidence": "medium" if has_verified_llm_ev else "low",
                 }
             )
         )
@@ -706,10 +1045,11 @@ def _apply_llm_overlay(
     overall = round(num / den) if den else base.overall
     coverage = round(100 * den / total_w) if total_w else base.coverage
     band = None if overall is None else ("Strong" if overall >= 75 else "Developing" if overall >= 50 else "Needs work")
+    quality_profile = _compute_quality_profile(updated_cats, coverage, overall, base.contradictions, related)
 
     llm_texts = [d.explanation for d in new_dims] + [w_ for d in new_dims for w_ in d.weaknesses] + [r_ for d in new_dims for r_ in d.recommendations]
     unverified_dois = _find_unverified_dois(llm_texts, full_text, ctx.get("references") or [], related)
-    note = f"Evaluated with {provider} ({model}); quotations verified against manuscript text."
+    note = f"Evaluated with {provider} ({model}); scores calibrated against verified manuscript evidence."
     if unverified_dois:
         note += f" Warning: unverified DOI citation(s) flagged ({', '.join(unverified_dois[:3])})."
 
@@ -720,6 +1060,7 @@ def _apply_llm_overlay(
             "band": band,
             "categories": updated_cats,
             "evaluation_dimensions": new_dims,
+            "quality_profile": quality_profile,
             "engine": f"llm:{provider}:{model}",
             "llm_provider": provider,
             "llm_model": model,
