@@ -1,8 +1,10 @@
 @echo off
 cd /d %~dp0
-if not exist .venv py -3.11 -m venv .venv
+if not exist .venv python -m venv .venv
 call .venv\Scripts\activate
-python -m pip install -q -r requirements.txt
+python -m pip install -q -r backend\requirements.txt
+pushd backend
 python -m alembic upgrade head
-echo Open http://localhost:8000
-python -m uvicorn app.main:app --reload --port 8000
+popd
+echo Open http://127.0.0.1:8000
+python -m uvicorn app.main:app --app-dir backend --reload --host 127.0.0.1 --port 8000

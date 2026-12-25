@@ -3,10 +3,10 @@
   "venv": ".venv",
   "pythonVersion": "3.12",
   "include": [
-    "app",
-    "tests"
+    "backend/app",
+    "backend/tests"
   ],
   "extraPaths": [
-    "."
+    "backend"
   ]
 }

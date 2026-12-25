@@ -16,24 +16,31 @@ build/
 
 # Testing & coverage
 .pytest_cache/
+.mypy_cache/
 .ruff_cache/
 .coverage
+.coverage.*
 htmlcov/
 coverage.xml
 
-# Local databases, vector stores & uploaded user manuscripts
+# Local databases, vector stores, models, temp files & uploaded user manuscripts
 *.db
 *.db*
 *.sqlite
 *.bak*
 *.log
-data/*.db*
-data/*.sqlite
-data/*.sqlite3
-data/chroma/
-data/uploads/*
-!data/.gitkeep
-!data/uploads/.gitkeep
+*.tmp
+*.temp
+*.zip
+*.onnx
+*.safetensors
+backend/data/*.db*
+backend/data/*.sqlite
+backend/data/*.sqlite3
+backend/data/chroma/
+backend/data/uploads/*
+!backend/data/.gitkeep
+!backend/data/uploads/.gitkeep
 
 # IDE, Node & OS artifacts
 .vscode/
