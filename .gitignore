@@ -8,11 +8,19 @@ __pycache__/
 *.py[cod]
 *$py.class
 .venv/
+.venv-ml/
 venv/
 env/
 *.egg-info/
 dist/
 build/
+
+# ML dataset preparation & training artifacts
+backend/ml/data/
+backend/ml/models/
+*.parquet
+*.arrow
+*.joblib
 
 # Testing & coverage
 .pytest_cache/

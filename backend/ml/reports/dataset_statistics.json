@@ -1,0 +1,53 @@
+{
+  "generated_at": "2026-12-25T06:12:03.182349+00:00",
+  "train_rows": 3409,
+  "validation_rows": 602,
+  "test_rows_untouched": 1000,
+  "num_features": 798,
+  "train_feature_nans": 0,
+  "validation_feature_nans": 0,
+  "targets_summary_train": {
+    "overall_reviewer_rating": {
+      "mean": 5.066,
+      "std": 0.9565,
+      "min": 1.0,
+      "max": 8.0
+    },
+    "technical_soundness": {
+      "mean": 2.6575,
+      "std": 0.388,
+      "min": 1.25,
+      "max": 4.0
+    },
+    "contribution_significance": {
+      "mean": 2.4317,
+      "std": 0.4052,
+      "min": 1.0,
+      "max": 3.8
+    },
+    "presentation_quality": {
+      "mean": 2.7074,
+      "std": 0.4298,
+      "min": 1.25,
+      "max": 4.0
+    }
+  },
+  "top_correlations_with_overall_rating": {
+    "word_count": 0.1689,
+    "has_limitations": -0.0688,
+    "equation_count": -0.0472,
+    "figure_count": -0.0415,
+    "table_count": -0.0403,
+    "avg_sentence_length": 0.0379,
+    "has_ablation": 0.0193,
+    "methodology_completeness": -0.0181,
+    "has_baselines": -0.0165,
+    "abstract_word_count": -0.0126,
+    "vocab_diversity": -0.009,
+    "section_count": -0.0048,
+    "citation_count": -0.0033,
+    "has_statistical_testing": -0.0005,
+    "n_references": NaN
+  },
+  "elapsed_seconds": 3.58
+}

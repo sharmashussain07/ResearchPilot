@@ -1,0 +1,240 @@
+{
+  "train": {
+    "split": "train",
+    "num_rows": 4011,
+    "missing_counts": {
+      "paper_id": 0,
+      "title": 0,
+      "markdown": 0,
+      "reviews": 0,
+      "rating_avg": 0,
+      "soundness_avg": 0,
+      "contribution_avg": 0,
+      "presentation_avg": 0,
+      "confidence_avg": 0,
+      "primary_area": 4011
+    },
+    "duplicates_within_split": {
+      "duplicate_paper_ids": 0,
+      "duplicate_normalized_titles": 0,
+      "duplicate_markdown_hashes": 0
+    },
+    "top_venues": {
+      "Submitted to ICLR 2025": 1549,
+      "ICLR 2025 Poster": 1439,
+      "ICLR 2025 Conference Withdrawn Submission": 712,
+      "ICLR 2025 Spotlight": 196,
+      "ICLR 2025 Oral": 111,
+      "ICLR 2025 Conference Desk Rejected Submission": 4
+    },
+    "distributions": {
+      "rating_avg": {
+        "count": 4011,
+        "min": 1.0,
+        "max": 8.6667,
+        "mean": 5.0587,
+        "std": 0.9578,
+        "median": 5.0
+      },
+      "soundness_avg": {
+        "count": 4011,
+        "min": 1.25,
+        "max": 4.0,
+        "mean": 2.6569,
+        "std": 0.3908,
+        "median": 2.75
+      },
+      "contribution_avg": {
+        "count": 4011,
+        "min": 1.0,
+        "max": 3.8,
+        "mean": 2.4261,
+        "std": 0.4092,
+        "median": 2.5
+      },
+      "presentation_avg": {
+        "count": 4011,
+        "min": 1.25,
+        "max": 4.0,
+        "mean": 2.7066,
+        "std": 0.4321,
+        "median": 2.75
+      },
+      "confidence_avg": {
+        "count": 4011,
+        "min": 1.75,
+        "max": 5.0,
+        "mean": 3.6399,
+        "std": 0.4765,
+        "median": 3.6667
+      },
+      "review_count": {
+        "count": 4011,
+        "min": 2.0,
+        "max": 8.0,
+        "mean": 4.0706,
+        "std": 0.6554,
+        "median": 4.0
+      },
+      "word_count": {
+        "count": 4011,
+        "min": 479.0,
+        "max": 105126.0,
+        "mean": 8107.7497,
+        "std": 3564.231,
+        "median": 7362.0
+      },
+      "rating_individual": {
+        "count": 16275,
+        "min": 1.0,
+        "max": 10.0,
+        "mean": 5.0597,
+        "std": 1.5828,
+        "median": 5.0
+      },
+      "soundness_individual": {
+        "count": 16275,
+        "min": 1.0,
+        "max": 4.0,
+        "mean": 2.657,
+        "std": 0.6841,
+        "median": 3.0
+      },
+      "contribution_individual": {
+        "count": 16275,
+        "min": 1.0,
+        "max": 4.0,
+        "mean": 2.427,
+        "std": 0.6996,
+        "median": 2.0
+      },
+      "presentation_individual": {
+        "count": 16275,
+        "min": 1.0,
+        "max": 4.0,
+        "mean": 2.7075,
+        "std": 0.7331,
+        "median": 3.0
+      }
+    }
+  },
+  "test": {
+    "split": "test",
+    "num_rows": 1000,
+    "missing_counts": {
+      "paper_id": 0,
+      "title": 0,
+      "markdown": 0,
+      "reviews": 0,
+      "rating_avg": 0,
+      "soundness_avg": 0,
+      "contribution_avg": 0,
+      "presentation_avg": 0,
+      "confidence_avg": 0,
+      "primary_area": 0
+    },
+    "duplicates_within_split": {
+      "duplicate_paper_ids": 0,
+      "duplicate_normalized_titles": 0,
+      "duplicate_markdown_hashes": 0
+    },
+    "top_venues": {
+      "unknown": 1000
+    },
+    "distributions": {
+      "rating_avg": {
+        "count": 1000,
+        "min": 0.5,
+        "max": 8.0,
+        "mean": 4.5294,
+        "std": 1.1032,
+        "median": 4.5
+      },
+      "soundness_avg": {
+        "count": 1000,
+        "min": 1.0,
+        "max": 4.0,
+        "mean": 2.6265,
+        "std": 0.3771,
+        "median": 2.6667
+      },
+      "contribution_avg": {
+        "count": 1000,
+        "min": 1.0,
+        "max": 3.75,
+        "mean": 2.438,
+        "std": 0.395,
+        "median": 2.5
+      },
+      "presentation_avg": {
+        "count": 1000,
+        "min": 1.0,
+        "max": 3.75,
+        "mean": 2.7139,
+        "std": 0.3835,
+        "median": 2.75
+      },
+      "confidence_avg": {
+        "count": 1000,
+        "min": 1.75,
+        "max": 5.0,
+        "mean": 3.6201,
+        "std": 0.4393,
+        "median": 3.6667
+      },
+      "review_count": {
+        "count": 1000,
+        "min": 3.0,
+        "max": 7.0,
+        "mean": 3.911,
+        "std": 0.491,
+        "median": 4.0
+      },
+      "word_count": {
+        "count": 1000,
+        "min": 724.0,
+        "max": 46922.0,
+        "mean": 9846.87,
+        "std": 4183.1648,
+        "median": 8921.0
+      },
+      "rating_individual": {
+        "count": 3907,
+        "min": 0.0,
+        "max": 10.0,
+        "mean": 4.5349,
+        "std": 1.8329,
+        "median": 4.0
+      },
+      "soundness_individual": {
+        "count": 3907,
+        "min": 1.0,
+        "max": 4.0,
+        "mean": 2.6278,
+        "std": 0.6671,
+        "median": 3.0
+      },
+      "contribution_individual": {
+        "count": 3907,
+        "min": 1.0,
+        "max": 4.0,
+        "mean": 2.4395,
+        "std": 0.6803,
+        "median": 2.0
+      },
+      "presentation_individual": {
+        "count": 3907,
+        "min": 1.0,
+        "max": 4.0,
+        "mean": 2.7128,
+        "std": 0.6802,
+        "median": 3.0
+      }
+    }
+  },
+  "cross_split_overlap": {
+    "shared_paper_ids": 0,
+    "shared_normalized_titles": 1,
+    "shared_markdown_hashes": 0
+  }
+}
